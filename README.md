@@ -97,11 +97,19 @@ Die Stage-Daten liest `dsw_stages.py` aus einem **AssetRipper-Export** des Spiel
    Oder: `python dsw_stages.py --export "…/ExportedProject" --out out/ux0/data/DeepSpaceWaifu/stages`
    `Stages.bat` erzeugt dabei auch Grafiken, Sounds und `manifest.json` direkt aus dem Export
    (`dsw_ripper_assets.py`). Der UnityPy-Extraktor ist damit nicht mehr nötig.
+   Außerdem übernimmt `dsw_menu.py` den Aufbau der Original-Menüs (`stages/menu.json`)
+   und kopiert die Schriften des Spiels nach `fonts/`.
 3. `out/ux0` wie beim Extraktor nach `ux0:` kopieren. Danach gibt es
    `ux0:data/DeepSpaceWaifu/stages/game.json`, `anims.json` und `stage_0.json` … `stage_19.json`.
 
 Liegt `stages/` auf der
 Vita, nutzt die VPK automatisch die Original-Stages, sonst das alte Zielschießen mit `levels.json`.
+Mit `stages/menu.json` sehen Hauptmenü, Optionen, Credits, die Handy-Auswahl der Mädchen,
+die Info-Seite und die Wahl des Spielmodus aus wie im Original. Neue Mädchen werden wie dort
+über die Summe der Sterne freigeschaltet.
+
+Im Menü: Steuerkreuz/Stick wählen, Kreuz bestätigt, Kreis geht zurück. Auf dem Handy wischt
+links (oder L) zum nächsten Mädchen, rechts, Kreuz oder R wählt es. Oben/unten blättert ohne Animation.
 
 ### Steuerung (Original-Stages)
 
@@ -188,7 +196,8 @@ docs/levels.md     Format von levels.json
 | --- | --- |
 | `ux0:data/DeepSpaceWaifu/manifest.json` | vom Extraktor, Liste aller Assets |
 | `ux0:data/DeepSpaceWaifu/levels.json` | Zuordnung Assets → Gameplay (editierbar) |
-| `ux0:data/DeepSpaceWaifu/stages/` | Stage-Daten der Original-Stages (von `dsw_stages.py`) |
+| `ux0:data/DeepSpaceWaifu/stages/` | Stage-Daten der Original-Stages (von `dsw_stages.py`), `menu.json` (von `dsw_menu.py`) |
+| `ux0:data/DeepSpaceWaifu/fonts/` | Schriften des Spiels (von `dsw_menu.py`) |
 | `ux0:data/DeepSpaceWaifu/save.json` | Spielstand und Lautstärke |
 | `ux0:data/DeepSpaceWaifu/vita-log.txt` | Log für die Fehlersuche |
 
