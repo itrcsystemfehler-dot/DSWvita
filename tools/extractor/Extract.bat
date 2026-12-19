@@ -14,12 +14,15 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist .venv (
+if not exist .venv\Scripts\python.exe (
   echo Creating Python environment ...
   %PY% -m venv .venv || goto :fail
 )
 call .venv\Scripts\activate.bat
+echo Installing/updating required packages ...
 python -m pip install --disable-pip-version-check --no-cache-dir -q -r requirements.txt || goto :fail
+rem Optional: reads the game's script data into meta\. Not needed to play.
+python -m pip install --disable-pip-version-check --no-cache-dir -q TypeTreeGeneratorAPI >nul 2>nul
 
 if "%~1"=="" (
   python dsw_extract.py --out out
@@ -29,11 +32,12 @@ if "%~1"=="" (
 if errorlevel 1 goto :fail
 echo.
 echo Finished. Copy the "ux0" folder inside "%~dp0out" to your Vita's ux0:
+echo so that ux0:data\DeepSpaceWaifu\manifest.json exists.
 pause
 exit /b 0
 
 :fail
 echo.
-echo Something went wrong, see the messages above.
+echo Something went wrong, see the messages above and "%~dp0out\extract-log.txt".
 pause
 exit /b 1
