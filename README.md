@@ -34,7 +34,11 @@ legal gekauften PC-Version. Das Prinzip ist dasselbe wie beim
      durchsucht. Liegt das Spiel woanders, zieh den Spielordner auf `Extract.bat`.
    - Linux/macOS: `./extract.sh "/pfad/zu/Deep Space Waifu"`
    - Ergebnis: `out/ux0/data/DeepSpaceWaifu/` mit `manifest.json`, `levels.json`,
-     `assets.txt`, `gfx/`, `sfx/`, `music/`.
+     `assets.txt`, `gfx/`, `sfx/`, `music/`, `fonts/`, `text/` und `meta/` (Szenen-,
+     Sprite- und Skriptdaten des Spiels für spätere Engine-Versionen).
+   - Ein kaputtes Asset bricht den Extraktor nicht ab: Es wird übersprungen und in
+     `out/extract-log.txt` protokolliert. `manifest.json` wird immer geschrieben. Am Ende
+     zeigt eine Zusammenfassung, wie viele Bilder, Sounds usw. gefunden und exportiert wurden.
 3. **Auf die Vita kopieren** (USB oder FTP mit VitaShell): den Inhalt von `out/ux0` nach `ux0:`.
    Der Ordner `data` wird dabei mit dem vorhandenen zusammengeführt. Danach gibt es
    `ux0:data/DeepSpaceWaifu/manifest.json`.
@@ -51,6 +55,9 @@ Fehlen die Daten, zeigt das Spiel beim Start den Hinweis „Game data not found�
   Bleibt der Fehler, lösch den Ordner `%LOCALAPPDATA%\pip\cache` und starte `Extract.bat` neu.
   Manchmal sperrt ein Virenscanner die Datei; dann hilft ein zweiter Versuch.
 - **Fehler bei `.venv`**: Lösch den Ordner `.venv` neben `Extract.bat` und starte das Skript neu.
+- **Es fehlen Bilder oder Sounds**: Schick `out/extract-log.txt` und
+  `out/ux0/data/DeepSpaceWaifu/assets.txt`. Beide enthalten nur Namen und Fehlermeldungen,
+  keine Spieldateien.
 
 ### „Game data not found“ / „manifest.json is missing“ auf der Vita
 

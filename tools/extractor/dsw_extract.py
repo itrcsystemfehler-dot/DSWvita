@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Deep Space Waifu Vita - data extractor.
 
-Reads YOUR OWN copy of the PC game (Steam/GOG, Windows build) and writes the
-folder that goes onto the Vita memory card:
+Reads YOUR OWN copy of the PC game (Windows build, Steam or other shop) and
+writes the folder that goes onto the Vita memory card:
 
     out/ux0/data/DeepSpaceWaifu/
-        manifest.json   list of every extracted texture/sound/music file
+        manifest.json   every extracted texture/sound/music/font file
         levels.json     how the Vita engine uses them (draft, editable)
         assets.txt      human-readable list with sizes and Unity paths
-        gfx/  sfx/  music/  text/
+        gfx/ sfx/ music/ fonts/ text/
+        meta/           scene objects, sprite data and script data of the
+                        game as JSON, for future versions of the Vita engine
+    out/extract-log.txt everything that happened, including every error
+
+The extractor never stops at a broken asset: it logs it and carries on, and
+manifest.json is always written for everything that was exported.
 
 Nothing from the game is ever stored in the git repository or the VPK.
 
@@ -22,20 +28,71 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import ntpath
 import os
 import re
 import shutil
 import string
 import sys
+import time
+import traceback
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator
 
+EXTRACTOR_VERSION = "1.0.0"
 DATA_FORMAT_VERSION = 1  # must match DATA_FORMAT_VERSION in source/common.hpp
 VITA_DIR = Path("ux0") / "data" / "DeepSpaceWaifu"
 OUT_RATE = 48000
 MUSIC_MIN_SECONDS = 20.0  # longer clips are treated as music and streamed
 VITA_TEXTURE_LIMIT = 4096  # hardware limit of the Vita GPU
+
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".tga", ".gif", ".webp"}
+AUDIO_EXT = {".ogg", ".wav", ".mp3", ".flac", ".aif", ".aiff"}
+VIDEO_EXT = {".mp4", ".webm", ".ogv", ".avi", ".mov", ".m4v"}
+
+# Unity object types dumped into meta/ (scene layout, scripts, animation hooks)
+META_TYPES = {
+    "GameObject", "Transform", "RectTransform", "SpriteRenderer", "MonoBehaviour",
+    "MonoScript", "Canvas", "Camera", "AudioSource", "Animator", "BoxCollider2D",
+    "CircleCollider2D", "PolygonCollider2D", "ParticleSystem", "SortingGroup",
+}
+
+
+# --------------------------------------------------------------------------
+# Logging: everything goes to the console and to out/extract-log.txt
+
+
+class Log:
+    def __init__(self) -> None:
+        self.file = None
+        self.errors = 0
+
+    def open(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = open(path, "w", encoding="utf-8")
+
+    def __call__(self, msg: str = "", console: bool = True) -> None:
+        if console:
+            try:
+                print(msg, flush=True)
+            except UnicodeEncodeError:  # old Windows consoles
+                print(msg.encode("ascii", "replace").decode(), flush=True)
+        if self.file:
+            self.file.write(msg + "\n")
+            self.file.flush()
+
+    def error(self, what: str, exc: BaseException) -> None:
+        self.errors += 1
+        self(f"  ! {what}: {type(exc).__name__}: {exc}", console=self.errors <= 30)
+        if self.file:
+            self.file.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+        if self.errors == 30:
+            print("  ! (further errors only in extract-log.txt)")
+
+
+log = Log()
 
 
 # --------------------------------------------------------------------------
@@ -50,7 +107,8 @@ def steam_library_roots() -> list[Path]:
             if base:
                 roots.append(Path(base) / "Steam")
         for letter in string.ascii_uppercase:
-            for sub in ("SteamLibrary", "Steam", "Games/Steam", "Program Files (x86)/Steam"):
+            for sub in ("SteamLibrary", "Steam", "Games/Steam", "Games/SteamLibrary",
+                        "Program Files (x86)/Steam", "Program Files/Steam"):
                 roots.append(Path(f"{letter}:/") / sub)
     else:
         home = Path.home()
@@ -69,116 +127,260 @@ def steam_library_roots() -> list[Path]:
             continue
         for match in re.finditer(r'"path"\s+"([^"]+)"', text):
             roots.append(Path(match.group(1).replace("\\\\", "\\")))
-    return roots
+    seen, unique_roots = set(), []
+    for r in roots:
+        key = str(r).lower()
+        if key not in seen:
+            seen.add(key)
+            unique_roots.append(r)
+    return unique_roots
 
 
 def find_data_dir(game: Path) -> Path | None:
-    """Returns the Unity '<Name>_Data' folder for a game folder (or the folder itself)."""
+    """Returns the Unity '<Name>_Data' folder for a game folder, its exe, or the folder itself."""
+    if game.is_file():  # someone passed the .exe
+        game = game.parent
     if game.name.endswith("_Data") and game.is_dir():
         return game
     if not game.is_dir():
         return None
-    candidates = sorted(p for p in game.iterdir() if p.is_dir() and p.name.endswith("_Data"))
+    try:
+        candidates = sorted(p for p in game.iterdir() if p.is_dir() and p.name.endswith("_Data"))
+    except OSError:
+        return None
     for c in candidates:
-        if (c / "globalgamemanagers").exists() or (c / "mainData").exists() or (c / "data.unity3d").exists():
+        if any((c / f).exists() for f in ("globalgamemanagers", "mainData", "data.unity3d", "resources.assets")):
             return c
-    return candidates[0] if candidates else None
+    if candidates:
+        return candidates[0]
+    # one level deeper (e.g. a GOG/itch zip that was unpacked into a sub folder)
+    for sub in sorted(p for p in game.iterdir() if p.is_dir()):
+        found = next((p for p in sub.iterdir() if p.is_dir() and p.name.endswith("_Data")), None) \
+            if os.access(sub, os.R_OK) else None
+        if found:
+            return found
+    return None
 
 
 def auto_find_game() -> Path | None:
+    found: list[Path] = []
     for root in steam_library_roots():
         common = root / "steamapps" / "common"
-        if not common.is_dir():
-            continue
         try:
             entries = list(common.iterdir())
         except OSError:
             continue
         for entry in entries:
             if "deep space waifu" in entry.name.lower() and find_data_dir(entry):
-                return entry
-    return None
+                found.append(entry)
+    if not found:
+        return None
+    # Prefer the original game over spin-offs (Fantasy, Flat Justice, World, ...)
+    found.sort(key=lambda p: (p.name.lower().strip() != "deep space waifu", len(p.name)))
+    if len(found) > 1:
+        log("Found several Deep Space Waifu games:")
+        for p in found:
+            log(f"  - {p}")
+        log(f"Using: {found[0]}   (pass --game to choose another one)")
+    return found[0]
+
+
+def ask_for_game() -> Path | None:
+    if not sys.stdin or not sys.stdin.isatty():
+        return None
+    log("The game was not found automatically.")
+    log("Drag the game folder into this window (or type its path) and press Enter:")
+    try:
+        answer = input("> ").strip().strip('"').strip("'")
+    except EOFError:
+        return None
+    return Path(answer) if answer else None
+
+
+# --------------------------------------------------------------------------
+# Items handed from the readers to the exporter
+
+
+@dataclass
+class Item:
+    kind: str  # "image", "audio", "text", "font"
+    name: str
+    container: str = ""  # Unity container path or file path, if known
+    image: object = None  # PIL.Image
+    audio: bytes = b""  # encoded audio (WAV/OGG/...) as produced by UnityPy
+    text: bytes = b""
+    ref: tuple = ()  # (assets file name, path id) of the Unity object, if any
+    sprite: dict | None = None  # rect/pivot/ppu of a Sprite
+
+
+def ref_key(file_name: str, path_id: int) -> tuple:
+    return (ntpath.basename(file_name or "").lower(), int(path_id))
 
 
 # --------------------------------------------------------------------------
 # Reading Unity assets
 
 
-@dataclass
-class Item:
-    kind: str  # "image", "audio", "text"
-    name: str
-    container: str = ""  # Unity container path, if the asset has one
-    image: object = None  # PIL.Image for images
-    audio: bytes = b""  # WAV/OGG bytes as produced by UnityPy
-    text: bytes = b""
+def load_environment(data_dir: Path):
+    import UnityPy
+
+    log(f"Reading Unity data from {data_dir} ...")
+    try:
+        env = UnityPy.load(str(data_dir))
+        if env.files:
+            return env
+        log("  UnityPy found nothing when loading the folder at once, trying file by file")
+    except Exception as exc:
+        log.error("loading the whole folder failed, trying file by file", exc)
+
+    env = UnityPy.Environment(path=str(data_dir))
+    for root, _dirs, files in os.walk(data_dir):
+        for f in sorted(files):
+            path = os.path.join(root, f)
+            if Path(f).suffix.lower() in IMAGE_EXT | AUDIO_EXT | VIDEO_EXT | {".dll", ".txt", ".json", ".xml"}:
+                continue
+            try:
+                env.load_file(path)
+            except Exception as exc:
+                log.error(f"cannot read {path}", exc)
+    return env
+
+
+def attach_typetree_generator(env, game_dir: Path) -> None:
+    """MonoBehaviour (script) data needs the game's DLLs to be readable.
+    Optional: without TypeTreeGeneratorAPI only the object headers are dumped."""
+    try:
+        from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
+    except Exception:
+        return
+    version = None
+    for f in env.assets:
+        version = getattr(f, "unity_version", None)
+        if version:
+            break
+    if not version:
+        return
+    try:
+        gen = TypeTreeGenerator(version)
+        gen.load_local_game(str(game_dir))
+        env.typetree_generator = gen
+        log(f"Script data reader enabled (Unity {version})")
+    except ImportError:
+        log("Script data reader not installed (optional): script fields will be skipped")
+    except Exception as exc:
+        log.error("script data reader could not load the game's DLLs (optional)", exc)
 
 
 def _parse(obj):
-    # UnityPy >= 1.20 prefers parse_as_object(); older versions only have read().
     fn = getattr(obj, "parse_as_object", None) or obj.read
     return fn()
 
 
-def collect_unity(data_dir: Path) -> Iterator[Item]:
+def _container_of(obj) -> str:
     try:
-        import UnityPy  # noqa: WPS433 (import inside function: optional dependency)
-    except ImportError:
-        sys.exit("UnityPy is missing. Run:  python -m pip install -r requirements.txt")
+        return obj.container or ""
+    except Exception:
+        return ""
 
-    print(f"Reading Unity data from {data_dir} ...")
-    env = UnityPy.load(str(data_dir))
-    containers: dict[int, str] = {}
+
+def _vec(v, keys=("x", "y", "z", "w")):
+    if v is None:
+        return None
+    return [round(float(getattr(v, k)), 4) for k in keys if hasattr(v, k)]
+
+
+def _sprite_info(data) -> dict:
+    info: dict = {}
     try:
-        for path, ref in env.container.items():
-            pid = getattr(ref, "path_id", None)
-            if pid is None:
-                pid = getattr(getattr(ref, "m_PathID", None), "real", None)
-            if pid is not None:
-                containers[pid] = path
-    except Exception:  # container table is optional
+        r = data.m_Rect
+        info["rect"] = [round(r.x, 2), round(r.y, 2), round(r.width, 2), round(r.height, 2)]
+    except Exception:
         pass
+    for attr, key in (("m_Pivot", "pivot"), ("m_Offset", "offset"), ("m_Border", "border")):
+        val = _vec(getattr(data, attr, None))
+        if val:
+            info[key] = val
+    ppu = getattr(data, "m_PixelsToUnits", None)
+    if ppu:
+        info["pixels_per_unit"] = round(float(ppu), 3)
+    try:
+        tex = data.m_RD.texture
+        info["texture_ref"] = list(ref_key(tex.assetsfile.name if tex.assetsfile else "", tex.path_id)) \
+            if tex.m_FileID == 0 else None
+    except Exception:
+        pass
+    return info
 
-    for obj in env.objects:
-        tname = obj.type.name
-        if tname not in ("Texture2D", "Sprite", "AudioClip", "TextAsset"):
+
+def collect_unity(env, stats: Counter, videos: list) -> Iterator[Item]:
+    objects = list(env.objects)
+    log(f"{len(objects)} Unity objects in {len(env.files)} files")
+    wanted = ("Texture2D", "Sprite", "AudioClip", "TextAsset", "Font", "VideoClip")
+    for n, obj in enumerate(objects, 1):
+        if n % 500 == 0:
+            log(f"  {n}/{len(objects)} objects ...")
+        try:
+            tname = obj.type.name
+        except Exception:
             continue
+        if tname not in wanted:
+            continue
+        stats[f"{tname} found"] += 1
+        ref = ref_key(obj.assets_file.name, obj.path_id)
+        container = _container_of(obj)
         try:
             data = _parse(obj)
-        except Exception as exc:  # broken or unsupported object: skip, keep going
-            print(f"  skip {tname} #{obj.path_id}: {exc}")
-            continue
-        name = getattr(data, "m_Name", None) or getattr(data, "name", "") or f"{tname}_{obj.path_id}"
-        container = containers.get(obj.path_id, "")
-        try:
+            name = getattr(data, "m_Name", None) or f"{tname}_{obj.path_id}"
             if tname == "Sprite":
-                yield Item("image", name, container, image=data.image)
+                yield Item("image", name, container, image=data.image, ref=ref, sprite=_sprite_info(data))
             elif tname == "Texture2D":
-                yield Item("image", name, container, image=(obj.path_id, data))
+                yield Item("image", name, container, image=data.image, ref=ref)
             elif tname == "AudioClip":
-                for sample_name, wav in data.samples.items():
-                    yield Item("audio", sample_name or name, container, audio=wav)
+                samples = data.samples
+                if not samples:
+                    raise ValueError("no audio data")
+                for sample_name, blob in samples.items():
+                    yield Item("audio", sample_name or name, container, audio=blob, ref=ref)
             elif tname == "TextAsset":
                 script = getattr(data, "m_Script", b"")
                 if isinstance(script, str):
                     script = script.encode("utf-8", "surrogateescape")
-                yield Item("text", name, container, text=script)
+                yield Item("text", name, container, text=bytes(script), ref=ref)
+            elif tname == "Font":
+                blob = bytes(bytearray(getattr(data, "m_FontData", None) or []))
+                if blob:
+                    yield Item("font", name, container, text=blob, ref=ref)
+            elif tname == "VideoClip":
+                videos.append(f"{name}  {getattr(data, 'm_OriginalPath', '')}")
         except Exception as exc:
-            print(f"  skip {tname} '{name}': {exc}")
+            stats[f"{tname} failed"] += 1
+            log.error(f"{tname} #{obj.path_id} in {obj.assets_file.name}", exc)
 
 
-def resolve_textures(items: Iterable[Item]) -> Iterator[Item]:
-    """Decodes Texture2D pixels. Textures behind a Sprite are exported too,
-    because stage art is often a plain texture; exact duplicates are dropped later."""
-    for item in items:
-        if item.kind == "image" and isinstance(item.image, tuple):
-            _, data = item.image
-            try:
-                item.image = data.image
-            except Exception as exc:
-                print(f"  skip texture '{item.name}': {exc}")
-                continue
-        yield item
+def collect_loose_files(data_dir: Path, stats: Counter, videos: list) -> Iterator[Item]:
+    """Plain media files (mostly in StreamingAssets) that are not Unity assets."""
+    from PIL import Image
+
+    for path in sorted(data_dir.rglob("*")):
+        ext = path.suffix.lower()
+        if not path.is_file() or ext not in IMAGE_EXT | AUDIO_EXT | VIDEO_EXT:
+            continue
+        rel = path.relative_to(data_dir).as_posix()
+        if ext in VIDEO_EXT:
+            videos.append(rel)
+            continue
+        kind = "image" if ext in IMAGE_EXT else "audio"
+        stats[f"loose {kind} found"] += 1
+        try:
+            if kind == "image":
+                with Image.open(path) as im:
+                    im.load()
+                    yield Item("image", path.stem, rel, image=im.copy())
+            else:
+                yield Item("audio", path.stem, rel, audio=path.read_bytes())
+        except Exception as exc:
+            stats[f"loose {kind} failed"] += 1
+            log.error(f"cannot read {rel}", exc)
 
 
 # --------------------------------------------------------------------------
@@ -198,46 +400,58 @@ class Exported:
     textures: dict[str, dict] = field(default_factory=dict)
     sounds: dict[str, dict] = field(default_factory=dict)
     music: dict[str, dict] = field(default_factory=dict)
+    fonts: dict[str, str] = field(default_factory=dict)
     texts: dict[str, str] = field(default_factory=dict)
+    refs: dict[tuple, str] = field(default_factory=dict)  # Unity object -> exported key
+    sprites: dict[str, dict] = field(default_factory=dict)
+    videos: list = field(default_factory=list)
+    stats: Counter = field(default_factory=Counter)
 
 
-def unique(key: str, taken: dict) -> str:
-    if key not in taken:
+def unique(key: str, *taken: dict) -> str:
+    def used(k):
+        return any(k.lower() in (t.lower() for t in table) for table in taken)
+
+    if not used(key):
         return key
     n = 2
-    while f"{key}_{n}" in taken:
+    while used(f"{key}_{n}"):
         n += 1
     return f"{key}_{n}"
 
 
-def export_image(item: Item, dest: Path, max_size: int, seen: dict[tuple, str], out: Exported) -> None:
+def export_image(item: Item, dest: Path, max_size: int, seen: dict, out: Exported) -> None:
     from PIL import Image
 
     img = item.image
     if img is None or img.width < 4 or img.height < 4:
+        out.stats["images skipped (tiny/empty)"] += 1
         return
     img = img.convert("RGBA")
     orig_w, orig_h = img.size
     # A Sprite and its Texture2D often have the same name and pixels: keep one.
-    fingerprint = (item.name, orig_w, orig_h, img.resize((8, 8)).tobytes())
+    fingerprint = (item.name.lower(), orig_w, orig_h, img.resize((8, 8)).tobytes())
     if fingerprint in seen:
-        return
-    limit = min(max_size, VITA_TEXTURE_LIMIT)
-    if max(img.size) > limit:
-        scale = limit / max(img.size)
-        img = img.resize((max(1, round(orig_w * scale)), max(1, round(orig_h * scale))), Image.LANCZOS)
-    key = unique(safe_name(item.name), out.textures)
-    seen[fingerprint] = key
-    rel = f"gfx/{key}.png"
-    img.save(dest / rel, optimize=False, compress_level=6)
-    out.textures[key] = {
-        "file": rel,
-        "w": img.width,
-        "h": img.height,
-        "orig_w": orig_w,
-        "orig_h": orig_h,
-        "container": item.container,
-    }
+        key = seen[fingerprint]
+        out.stats["images deduplicated"] += 1
+    else:
+        limit = min(max_size, VITA_TEXTURE_LIMIT)
+        if max(img.size) > limit:
+            scale = limit / max(img.size)
+            img = img.resize((max(1, round(orig_w * scale)), max(1, round(orig_h * scale))), Image.LANCZOS)
+        key = unique(safe_name(item.name), out.textures)
+        seen[fingerprint] = key
+        rel = f"gfx/{key}.png"
+        img.save(dest / rel, compress_level=6)
+        out.textures[key] = {
+            "file": rel, "w": img.width, "h": img.height,
+            "orig_w": orig_w, "orig_h": orig_h, "container": item.container,
+        }
+        out.stats["images exported"] += 1
+    if item.ref:
+        out.refs[item.ref] = key
+    if item.sprite is not None:
+        out.sprites[key] = item.sprite
 
 
 def to_48k_stereo(data, rate: int):
@@ -253,27 +467,28 @@ def to_48k_stereo(data, rate: int):
         n_out = max(1, int(round(len(data) * OUT_RATE / rate)))
         src = np.linspace(0, len(data) - 1, n_out)
         data = np.stack([np.interp(src, np.arange(len(data)), data[:, c]) for c in range(2)], axis=1)
-    return data.astype("float32")
+    return np.clip(data, -1.0, 1.0).astype("float32")
 
 
 def export_audio(item: Item, dest: Path, out: Exported) -> None:
     import soundfile as sf
 
-    try:
-        data, rate = sf.read(io.BytesIO(item.audio), dtype="float32", always_2d=True)
-    except Exception as exc:
-        print(f"  skip audio '{item.name}': {exc}")
-        return
+    data, rate = sf.read(io.BytesIO(item.audio), dtype="float32", always_2d=True)
     if len(data) == 0:
+        out.stats["audio skipped (empty)"] += 1
         return
     seconds = len(data) / rate
     data = to_48k_stereo(data, rate)
     is_music = seconds >= MUSIC_MIN_SECONDS
-    table = out.music if is_music else out.sounds
-    key = unique(safe_name(Path(item.name).stem), {**out.music, **out.sounds})
+    key = unique(safe_name(Path(item.name).stem), out.music, out.sounds)
     rel = f"{'music' if is_music else 'sfx'}/{key}.ogg"
     sf.write(dest / rel, data, OUT_RATE, format="OGG", subtype="VORBIS")
-    table[key] = {"file": rel, "seconds": round(seconds, 2), "container": item.container}
+    (out.music if is_music else out.sounds)[key] = {
+        "file": rel, "seconds": round(seconds, 2), "container": item.container,
+    }
+    if item.ref:
+        out.refs[item.ref] = key
+    out.stats["music exported" if is_music else "sounds exported"] += 1
 
 
 def export_text(item: Item, dest: Path, out: Exported) -> None:
@@ -281,26 +496,134 @@ def export_text(item: Item, dest: Path, out: Exported) -> None:
     rel = f"text/{key}.txt"
     (dest / rel).write_bytes(item.text)
     out.texts[key] = rel
+    if item.ref:
+        out.refs[item.ref] = key
+    out.stats["texts exported"] += 1
 
 
-def export_all(items: Iterable[Item], dest: Path, max_size: int) -> Exported:
-    for sub in ("gfx", "sfx", "music", "text"):
+def export_font(item: Item, dest: Path, out: Exported) -> None:
+    ext = ".otf" if item.text[:4] == b"OTTO" else ".ttf"
+    key = unique(safe_name(item.name), out.fonts)
+    rel = f"fonts/{key}{ext}"
+    (dest / rel).write_bytes(item.text)
+    out.fonts[key] = rel
+    if item.ref:
+        out.refs[item.ref] = key
+    out.stats["fonts exported"] += 1
+
+
+def export_all(items: Iterable[Item], dest: Path, max_size: int, out: Exported | None = None) -> Exported:
+    """Exports every item. A broken item is logged and skipped, never fatal."""
+    for sub in ("gfx", "sfx", "music", "fonts", "text", "meta"):
         shutil.rmtree(dest / sub, ignore_errors=True)
         (dest / sub).mkdir(parents=True, exist_ok=True)
-    out = Exported()
-    seen: dict[tuple, str] = {}
-    count = 0
+    out = out or Exported()
+    seen: dict = {}
     for item in items:
-        count += 1
-        if count % 50 == 0:
-            print(f"  {count} assets ...")
-        if item.kind == "image":
-            export_image(item, dest, max_size, seen, out)
-        elif item.kind == "audio":
-            export_audio(item, dest, out)
-        elif item.kind == "text":
-            export_text(item, dest, out)
+        try:
+            if item.kind == "image":
+                export_image(item, dest, max_size, seen, out)
+            elif item.kind == "audio":
+                export_audio(item, dest, out)
+            elif item.kind == "text":
+                export_text(item, dest, out)
+            elif item.kind == "font":
+                export_font(item, dest, out)
+        except Exception as exc:
+            out.stats[f"{item.kind} export failed"] += 1
+            log.error(f"exporting {item.kind} '{item.name}' ({item.container})", exc)
     return out
+
+
+# --------------------------------------------------------------------------
+# meta/: scene objects and script data, so that future engine versions can
+# place sprites exactly like the PC game without running the extractor again.
+
+
+def _jsonable(value, resolve, depth=0):
+    if depth > 40:
+        return "..."
+    if isinstance(value, dict):
+        if set(value) >= {"m_FileID", "m_PathID"} and len(value) <= 3:
+            return resolve(value["m_FileID"], value["m_PathID"])
+        return {str(k): _jsonable(v, resolve, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        if len(value) > 2000:
+            return f"<{len(value)} values>"
+        return [_jsonable(v, resolve, depth + 1) for v in value]
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<{len(value)} bytes>"
+    if isinstance(value, float):
+        return round(value, 5)
+    if isinstance(value, (str, int, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def dump_meta(env, dest: Path, out: Exported) -> None:
+    """Writes meta/objects/<file>.json with every scene object of interest,
+    with references turned into readable names (exported asset keys,
+    object names, script class names)."""
+    log("Writing scene and script data (meta/) ...")
+    names: dict[tuple, str] = {}
+    by_file: dict[str, list] = {}
+    for obj in env.objects:
+        try:
+            tname = obj.type.name
+        except Exception:
+            continue
+        if tname not in META_TYPES:
+            continue
+        by_file.setdefault(obj.assets_file.name, []).append(obj)
+        if tname in ("GameObject", "MonoScript"):
+            try:
+                d = obj.parse_as_dict()
+                label = d.get("m_ClassName") if tname == "MonoScript" else d.get("m_Name")
+                names[ref_key(obj.assets_file.name, obj.path_id)] = f"{tname}:{label}"
+            except Exception:
+                pass
+
+    (dest / "meta" / "objects").mkdir(parents=True, exist_ok=True)
+    total = 0
+    for file_name, objs in by_file.items():
+        assets_file = objs[0].assets_file
+        externals = [ntpath.basename(e.path) for e in getattr(assets_file, "externals", [])]
+
+        def resolve(file_id, path_id, _file=file_name, _ext=externals):
+            if not path_id:
+                return None
+            target = _file if file_id == 0 else (_ext[file_id - 1] if 0 < file_id <= len(_ext) else "?")
+            key = ref_key(target, path_id)
+            if key in out.refs:
+                return f"asset:{out.refs[key]}"
+            return names.get(key, f"ref:{key[0]}#{path_id}")
+
+        entries = []
+        for obj in objs:
+            tname = obj.type.name
+            entry = {"id": obj.path_id, "type": tname}
+            try:
+                entry.update(_jsonable(obj.parse_as_dict(), resolve))
+            except Exception as exc:
+                if tname == "MonoBehaviour":
+                    try:  # without the script reader only the header is readable
+                        head = obj.parse_monobehaviour_head()
+                        entry["m_Name"] = getattr(head, "m_Name", "")
+                        for attr in ("m_GameObject", "m_Script"):
+                            p = getattr(head, attr, None)
+                            if p is not None:
+                                entry[attr] = resolve(p.m_FileID, p.path_id)
+                        entry["fields"] = "unavailable (script data reader not installed)"
+                    except Exception as exc2:
+                        entry["error"] = str(exc2)
+                else:
+                    entry["error"] = str(exc)
+            entries.append(entry)
+        total += len(entries)
+        path = dest / "meta" / "objects" / f"{safe_name(file_name)}.json"
+        path.write_text(json.dumps(entries, indent=1, ensure_ascii=False), encoding="utf-8")
+    (dest / "meta" / "sprites.json").write_text(json.dumps(out.sprites, indent=1), encoding="utf-8")
+    log(f"  {total} objects from {len(by_file)} files")
 
 
 # --------------------------------------------------------------------------
@@ -342,7 +665,7 @@ def draft_levels(ex: Exported) -> dict:
                      and max(v["orig_w"], v["orig_h"]) <= 400, False)
 
     def sound(*words):
-        for k in ex.sounds:
+        for k in sorted(ex.sounds):
             if _has(k, *words):
                 return k
         return ""
@@ -355,6 +678,7 @@ def draft_levels(ex: Exported) -> dict:
         v = tex[k]
         groups.setdefault((_group_key(k, v), v["orig_w"], v["orig_h"]), []).append(k)
 
+    music = sorted(ex.music)
     levels = []
     for i, (_, members) in enumerate(sorted(groups.items(), key=lambda kv: kv[0][0])):
         members.sort()
@@ -363,17 +687,17 @@ def draft_levels(ex: Exported) -> dict:
         levels.append({
             "name": f"Stage {i + 1}",
             "background": backgrounds[i % len(backgrounds)] if backgrounds else "",
-            "music": list(ex.music)[i % len(ex.music)] if ex.music else "",
+            "music": music[i % len(music)] if music else "",
             "waifu": base,
             "reveal": "",
             "layers": [{"sprite": m, "x": 0, "y": 0, "hp": 25} for m in layers],
-            "spawn_every": max(0.9, 2.2 - 0.1 * i),
+            "spawn_every": round(max(0.9, 2.2 - 0.1 * i), 2),
             "max_enemies": min(8, 3 + i // 2),
             "kill_goal": 0 if layers else 12 + 2 * i,
         })
     if not levels:
         levels.append({"name": "Stage 1", "background": backgrounds[0] if backgrounds else "",
-                       "music": next(iter(ex.music), ""), "waifu": "", "layers": [], "kill_goal": 15})
+                       "music": music[0] if music else "", "waifu": "", "layers": [], "kill_goal": 15})
 
     enemies = [{"sprite": e, "shot_sprite": shot_imgs[0] if shot_imgs else "", "hp": 3,
                 "speed": 120, "fire_every": 2.5, "score": 100, "size": 96} for e in enemy_imgs[:6]]
@@ -386,7 +710,7 @@ def draft_levels(ex: Exported) -> dict:
         "ui": {
             "title_background": backgrounds[0] if backgrounds else "",
             "title_logo": logo[0] if logo else "",
-            "menu_music": next(iter(ex.music), ""),
+            "menu_music": music[0] if music else "",
             "crosshair": cross[0] if cross else "",
         },
         "sounds": {
@@ -407,21 +731,30 @@ def draft_levels(ex: Exported) -> dict:
 # --------------------------------------------------------------------------
 
 
-def write_reports(dest: Path, ex: Exported, regen_levels: bool) -> None:
+def write_manifest(dest: Path, ex: Exported) -> None:
     manifest = {
         "format": DATA_FORMAT_VERSION,
+        "extractor": EXTRACTOR_VERSION,
         "game": "Deep Space Waifu",
         "textures": {k: v["file"] for k, v in ex.textures.items()},
         "sounds": {k: v["file"] for k, v in ex.sounds.items()},
         "music": {k: v["file"] for k, v in ex.music.items()},
+        "fonts": dict(ex.fonts),
+        "texts": dict(ex.texts),
         # Exported size / original size, for images that were shrunk. The Vita
         # engine uses it so that levels.json can use original game pixels.
         "scale": {k: round(v["w"] / v["orig_w"], 6) for k, v in ex.textures.items()
                   if v["w"] != v["orig_w"]},
     }
-    (dest / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
+    tmp = dest / "manifest.json.tmp"
+    tmp.write_text(json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, dest / "manifest.json")
 
-    lines = ["# Extracted assets (name  size  unity path)", "", "## textures"]
+
+def write_reports(dest: Path, ex: Exported, regen_levels: bool) -> None:
+    write_manifest(dest, ex)
+
+    lines = [f"# Extracted assets (dsw_extract {EXTRACTOR_VERSION}): name  size  unity path", "", "## textures"]
     for k, v in sorted(ex.textures.items()):
         size = f"{v['orig_w']}x{v['orig_h']}"
         if (v["w"], v["h"]) != (v["orig_w"], v["orig_h"]):
@@ -431,45 +764,100 @@ def write_reports(dest: Path, ex: Exported, regen_levels: bool) -> None:
         lines += ["", f"## {title}"]
         for k, v in sorted(table.items()):
             lines.append(f"{k:48} {v['seconds']:>7}s  {v['container']}")
+    lines += ["", "## fonts"] + sorted(ex.fonts)
+    lines += ["", "## texts"] + sorted(ex.texts)
+    if ex.videos:
+        lines += ["", "## videos (not extracted, the Vita engine does not play video)"] + ex.videos
+    lines += ["", "## statistics"] + [f"{k}: {v}" for k, v in sorted(ex.stats.items())]
     (dest / "assets.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     levels_path = dest / "levels.json"
     if regen_levels or not levels_path.exists():
         levels_path.write_text(json.dumps(draft_levels(ex), indent=2), encoding="utf-8")
-        print(f"Wrote draft {levels_path}")
+        log(f"Wrote draft {levels_path}")
     else:
-        print(f"Kept your existing {levels_path} (use --regen-levels to replace it)")
+        log(f"Kept your existing {levels_path} (use --regen-levels to replace it)")
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--game", type=Path, help="game folder (contains the *_Data folder)")
+    ap.add_argument("--game", type=Path, help="game folder (contains the *_Data folder), its .exe or the _Data folder")
     ap.add_argument("--out", type=Path, default=Path("out"), help="output folder (default: out)")
     ap.add_argument("--max-size", type=int, default=1536,
                     help="longest side of extracted images in pixels (default 1536, Vita max 4096)")
     ap.add_argument("--regen-levels", action="store_true", help="overwrite an existing levels.json")
+    ap.add_argument("--no-meta", action="store_true", help="skip the scene/script dump in meta/")
     args = ap.parse_args(argv)
 
-    game = args.game or auto_find_game()
+    log.open(args.out / "extract-log.txt")
+    log(f"Deep Space Waifu Vita extractor {EXTRACTOR_VERSION}  (Python {sys.version.split()[0]})")
+    try:
+        import PIL
+        import soundfile
+        import UnityPy
+        log(f"UnityPy {UnityPy.__version__}, Pillow {PIL.__version__}, libsndfile {soundfile.__libsndfile_version__}")
+    except ImportError as exc:
+        log(f"Missing Python package: {exc.name}. Run:  python -m pip install -r requirements.txt")
+        return 2
+
+    game = args.game
+    if game is not None:
+        game = Path(str(game).strip().strip('"'))
+    else:
+        game = auto_find_game() or ask_for_game()
     if game is None:
-        print("Could not find the game automatically. Pass it with --game \"<folder>\".")
+        log("Could not find the game. Pass it with --game \"<folder>\" or drag the folder onto Extract.bat.")
         return 2
     data_dir = find_data_dir(game)
     if data_dir is None:
-        print(f"{game} does not look like a Unity game folder (no *_Data folder).")
+        log(f"{game} does not look like a Unity game folder (no *_Data folder inside).")
         return 2
+    game_dir = data_dir.parent
+    log(f"Game folder: {game_dir}")
 
     dest = args.out / VITA_DIR
     dest.mkdir(parents=True, exist_ok=True)
-    ex = export_all(resolve_textures(collect_unity(data_dir)), dest, args.max_size)
-    if not ex.textures:
-        print("No images were found. Is this the Windows build of Deep Space Waifu?")
-        return 1
-    write_reports(dest, ex, args.regen_levels)
+    ex = Exported()
+    started = time.time()
+    try:
+        env = load_environment(data_dir)
+        if not args.no_meta:
+            attach_typetree_generator(env, game_dir)
 
-    print()
-    print(f"Done: {len(ex.textures)} images, {len(ex.sounds)} sounds, {len(ex.music)} music tracks.")
-    print(f"Copy the folder  {args.out / 'ux0'}  onto the Vita's ux0: (merge with the existing data folder).")
+        def all_items():
+            yield from collect_unity(env, ex.stats, ex.videos)
+            yield from collect_loose_files(data_dir, ex.stats, ex.videos)
+
+        export_all(all_items(), dest, args.max_size, ex)
+        if not args.no_meta:
+            try:
+                dump_meta(env, dest, ex)
+            except Exception as exc:
+                log.error("writing meta/ failed (the Vita data is still complete)", exc)
+    except KeyboardInterrupt:
+        log("Interrupted - writing what was exported so far.")
+    except Exception as exc:
+        log.error("unexpected error - writing what was exported so far", exc)
+    finally:
+        # Always leave a usable manifest.json behind.
+        write_reports(dest, ex, args.regen_levels)
+
+    log()
+    log("Summary:")
+    for k, v in sorted(ex.stats.items()):
+        log(f"  {k:32} {v}")
+    log(f"  {'errors':32} {log.errors}")
+    log(f"  {'time':32} {time.time() - started:.0f} s")
+    log()
+    if not ex.textures:
+        log("No images were exported - see extract-log.txt. Is this the Windows build of the game?")
+        return 1
+    log(f"Done: {len(ex.textures)} images, {len(ex.sounds)} sounds, {len(ex.music)} music tracks, "
+        f"{len(ex.fonts)} fonts.")
+    log(f"Copy the folder  {(args.out / 'ux0').resolve()}  onto the Vita's ux0:")
+    log("  so that this file exists:  ux0:data/DeepSpaceWaifu/manifest.json")
+    if log.errors:
+        log(f"{log.errors} assets could not be read; details in {args.out / 'extract-log.txt'}")
     return 0
 
 
