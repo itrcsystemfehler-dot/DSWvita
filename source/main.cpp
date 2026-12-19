@@ -784,7 +784,9 @@ int main() {
     scePowerSetGpuClockFrequency(222);
     scePowerSetGpuXbarClockFrequency(166);
 
-    vita2d_init();
+    // The default 1 MB vertex pool overflows (GPU crash) with a few hundred
+    // sprites and particles in one frame.
+    vita2d_init_advanced(8 * 1024 * 1024);
     vita2d_set_clear_color(RGBA8(0, 0, 0, 255));
     log_open();
     log_printf("Deep Space Waifu Vita %s starting", VITA_VERSION_STRING);
