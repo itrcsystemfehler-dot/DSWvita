@@ -9,12 +9,15 @@ writes the folder that goes onto the Vita memory card:
         levels.json     how the Vita engine uses them (draft, editable)
         assets.txt      human-readable list with sizes and Unity paths
         gfx/ sfx/ music/ fonts/ text/
-        meta/           scene objects, sprite data and script data of the
-                        game as JSON, for future versions of the Vita engine
+        sprites.json    rect/pivot/pixels-per-unit of every sprite
+    out/meta/           scene objects and script data of the game (gzip JSON,
+                        stays on the PC, only for working on the engine)
     out/extract-log.txt everything that happened, including every error
 
 The extractor never stops at a broken asset: it logs it and carries on, and
-manifest.json is always written for everything that was exported.
+manifest.json is kept up to date while it runs. If the process gets killed
+(a crash inside a native decoder, or running out of memory), the next run
+skips the object that was being decoded; Extract.bat restarts automatically.
 
 Nothing from the game is ever stored in the git repository or the VPK.
 
@@ -26,6 +29,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import faulthandler
+import gc
 import io
 import json
 import ntpath
@@ -41,7 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator
 
-EXTRACTOR_VERSION = "1.0.0"
+EXTRACTOR_VERSION = "1.1.0"
 DATA_FORMAT_VERSION = 1  # must match DATA_FORMAT_VERSION in source/common.hpp
 VITA_DIR = Path("ux0") / "data" / "DeepSpaceWaifu"
 OUT_RATE = 48000
@@ -71,7 +76,11 @@ class Log:
 
     def open(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.file = open(path, "w", encoding="utf-8")
+        self.file = open(path, "a", encoding="utf-8")
+        self.file.write("\n" + "=" * 72 + "\n" + time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+        # A crash in native code (texture/audio decoders) kills Python without
+        # an exception; this at least writes the Python stack to the log.
+        faulthandler.enable(self.file)
 
     def __call__(self, msg: str = "", console: bool = True) -> None:
         if console:
@@ -93,6 +102,39 @@ class Log:
 
 
 log = Log()
+
+
+class CrashGuard:
+    """Remembers which Unity object is being decoded. If the process dies
+    while decoding it (native crash, out of memory), the next run skips it."""
+
+    def __init__(self, out_dir: Path) -> None:
+        self.marker = out_dir / ".in-progress.txt"
+        self.skip_file = out_dir / "skip-objects.txt"
+        self.skip: set[str] = set()
+        if self.skip_file.exists():
+            self.skip = {line.split()[0] for line in self.skip_file.read_text(encoding="utf-8").splitlines()
+                         if line.strip()}
+        if self.marker.exists():
+            crashed = self.marker.read_text(encoding="utf-8").strip()
+            if crashed:
+                key = crashed.split()[0]
+                self.skip.add(key)
+                with open(self.skip_file, "a", encoding="utf-8") as f:
+                    f.write(crashed + "\n")
+                log(f"The last run stopped while reading {crashed} - skipping it from now on.")
+        if self.skip:
+            log(f"{len(self.skip)} object(s) are skipped because they crashed before (see {self.skip_file.name})")
+
+    def enter(self, key: str, desc: str) -> None:
+        with open(self.marker, "w", encoding="utf-8") as f:
+            f.write(f"{key} {desc}\n")
+
+    def finish(self) -> None:
+        try:
+            self.marker.unlink()
+        except FileNotFoundError:
+            pass
 
 
 # --------------------------------------------------------------------------
@@ -312,12 +354,21 @@ def _sprite_info(data) -> dict:
     return info
 
 
-def collect_unity(env, stats: Counter, videos: list) -> Iterator[Item]:
+def _has_texture_data(tex) -> bool:
+    if getattr(tex, "image_data", None):
+        return True
+    stream = getattr(tex, "m_StreamData", None)
+    return bool(stream and getattr(stream, "path", "") and getattr(stream, "size", 0))
+
+
+def collect_unity(env, stats: Counter, videos: list, guard: CrashGuard | None = None) -> Iterator[Item]:
     objects = list(env.objects)
     log(f"{len(objects)} Unity objects in {len(env.files)} files")
     wanted = ("Texture2D", "Sprite", "AudioClip", "TextAsset", "Font", "VideoClip")
+    last_file = None
+    sprites_since_clear = 0
     for n, obj in enumerate(objects, 1):
-        if n % 500 == 0:
+        if n % 5000 == 0:
             log(f"  {n}/{len(objects)} objects ...")
         try:
             tname = obj.type.name
@@ -325,15 +376,37 @@ def collect_unity(env, stats: Counter, videos: list) -> Iterator[Item]:
             continue
         if tname not in wanted:
             continue
+        assets_file = obj.assets_file
+        # UnityPy keeps every decoded sprite atlas of a file in memory. With
+        # hundreds of files that fills the RAM, so drop it regularly.
+        if assets_file is not last_file or sprites_since_clear >= 40:
+            for f in (last_file, assets_file):
+                cache = getattr(f, "_cache", None)
+                if isinstance(cache, dict):
+                    cache.clear()
+            if assets_file is not last_file:
+                gc.collect()
+            last_file = assets_file
+            sprites_since_clear = 0
+        key = f"{assets_file.name}#{obj.path_id}"
+        if guard and key in guard.skip:
+            stats[f"{tname} skipped (crashed before)"] += 1
+            continue
         stats[f"{tname} found"] += 1
-        ref = ref_key(obj.assets_file.name, obj.path_id)
+        ref = ref_key(assets_file.name, obj.path_id)
         container = _container_of(obj)
+        if guard:
+            guard.enter(key, f"{tname} {container}")
         try:
             data = _parse(obj)
             name = getattr(data, "m_Name", None) or f"{tname}_{obj.path_id}"
             if tname == "Sprite":
+                sprites_since_clear += 1
                 yield Item("image", name, container, image=data.image, ref=ref, sprite=_sprite_info(data))
             elif tname == "Texture2D":
+                if not _has_texture_data(data):
+                    stats["Texture2D empty (no pixels, skipped)"] += 1
+                    continue
                 yield Item("image", name, container, image=data.image, ref=ref)
             elif tname == "AudioClip":
                 samples = data.samples
@@ -354,7 +427,7 @@ def collect_unity(env, stats: Counter, videos: list) -> Iterator[Item]:
                 videos.append(f"{name}  {getattr(data, 'm_OriginalPath', '')}")
         except Exception as exc:
             stats[f"{tname} failed"] += 1
-            log.error(f"{tname} #{obj.path_id} in {obj.assets_file.name}", exc)
+            log.error(f"{tname} '{getattr(obj, 'container', '') or ''}' {key}", exc)
 
 
 def collect_loose_files(data_dir: Path, stats: Counter, videos: list) -> Iterator[Item]:
@@ -512,14 +585,19 @@ def export_font(item: Item, dest: Path, out: Exported) -> None:
     out.stats["fonts exported"] += 1
 
 
-def export_all(items: Iterable[Item], dest: Path, max_size: int, out: Exported | None = None) -> Exported:
-    """Exports every item. A broken item is logged and skipped, never fatal."""
-    for sub in ("gfx", "sfx", "music", "fonts", "text", "meta"):
+def export_all(items: Iterable[Item], dest: Path, max_size: int, out: Exported | None = None,
+               checkpoint=None) -> Exported:
+    """Exports every item. A broken item is logged and skipped, never fatal.
+    checkpoint() is called every 100 items so that the data on disk stays usable."""
+    shutil.rmtree(dest / "meta", ignore_errors=True)  # written by 1.0, now on the PC side
+    for sub in ("gfx", "sfx", "music", "fonts", "text"):
         shutil.rmtree(dest / sub, ignore_errors=True)
         (dest / sub).mkdir(parents=True, exist_ok=True)
     out = out or Exported()
     seen: dict = {}
-    for item in items:
+    for count, item in enumerate(items, 1):
+        if checkpoint and count % 100 == 0:
+            checkpoint()
         try:
             if item.kind == "image":
                 export_image(item, dest, max_size, seen, out)
@@ -560,11 +638,14 @@ def _jsonable(value, resolve, depth=0):
     return str(value)
 
 
-def dump_meta(env, dest: Path, out: Exported) -> None:
-    """Writes meta/objects/<file>.json with every scene object of interest,
+def dump_meta(env, meta_dir: Path, out: Exported) -> None:
+    """Writes meta/objects/<file>.json.gz with every scene object of interest,
     with references turned into readable names (exported asset keys,
     object names, script class names)."""
-    log("Writing scene and script data (meta/) ...")
+    import gzip
+
+    log(f"Writing scene and script data to {meta_dir} ...")
+    shutil.rmtree(meta_dir, ignore_errors=True)
     names: dict[tuple, str] = {}
     by_file: dict[str, list] = {}
     for obj in env.objects:
@@ -583,7 +664,7 @@ def dump_meta(env, dest: Path, out: Exported) -> None:
             except Exception:
                 pass
 
-    (dest / "meta" / "objects").mkdir(parents=True, exist_ok=True)
+    (meta_dir / "objects").mkdir(parents=True, exist_ok=True)
     total = 0
     for file_name, objs in by_file.items():
         assets_file = objs[0].assets_file
@@ -620,9 +701,9 @@ def dump_meta(env, dest: Path, out: Exported) -> None:
                     entry["error"] = str(exc)
             entries.append(entry)
         total += len(entries)
-        path = dest / "meta" / "objects" / f"{safe_name(file_name)}.json"
-        path.write_text(json.dumps(entries, indent=1, ensure_ascii=False), encoding="utf-8")
-    (dest / "meta" / "sprites.json").write_text(json.dumps(out.sprites, indent=1), encoding="utf-8")
+        path = meta_dir / "objects" / f"{safe_name(file_name)}.json.gz"
+        with gzip.open(path, "wt", encoding="utf-8") as f:
+            json.dump(entries, f, ensure_ascii=False)
     log(f"  {total} objects from {len(by_file)} files")
 
 
@@ -751,8 +832,17 @@ def write_manifest(dest: Path, ex: Exported) -> None:
     os.replace(tmp, dest / "manifest.json")
 
 
+def write_levels(dest: Path, ex: Exported, overwrite: bool) -> bool:
+    levels_path = dest / "levels.json"
+    if overwrite or not levels_path.exists():
+        levels_path.write_text(json.dumps(draft_levels(ex), indent=2), encoding="utf-8")
+        return True
+    return False
+
+
 def write_reports(dest: Path, ex: Exported, regen_levels: bool) -> None:
     write_manifest(dest, ex)
+    (dest / "sprites.json").write_text(json.dumps(ex.sprites, indent=1), encoding="utf-8")
 
     lines = [f"# Extracted assets (dsw_extract {EXTRACTOR_VERSION}): name  size  unity path", "", "## textures"]
     for k, v in sorted(ex.textures.items()):
@@ -771,12 +861,10 @@ def write_reports(dest: Path, ex: Exported, regen_levels: bool) -> None:
     lines += ["", "## statistics"] + [f"{k}: {v}" for k, v in sorted(ex.stats.items())]
     (dest / "assets.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    levels_path = dest / "levels.json"
-    if regen_levels or not levels_path.exists():
-        levels_path.write_text(json.dumps(draft_levels(ex), indent=2), encoding="utf-8")
-        log(f"Wrote draft {levels_path}")
+    if write_levels(dest, ex, regen_levels):
+        log(f"Wrote draft {dest / 'levels.json'}")
     else:
-        log(f"Kept your existing {levels_path} (use --regen-levels to replace it)")
+        log(f"Kept your existing {dest / 'levels.json'} (use --regen-levels to replace it)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -786,7 +874,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-size", type=int, default=1536,
                     help="longest side of extracted images in pixels (default 1536, Vita max 4096)")
     ap.add_argument("--regen-levels", action="store_true", help="overwrite an existing levels.json")
-    ap.add_argument("--no-meta", action="store_true", help="skip the scene/script dump in meta/")
+    ap.add_argument("--no-meta", action="store_true", help="skip the scene/script dump in out/meta/")
     args = ap.parse_args(argv)
 
     log.open(args.out / "extract-log.txt")
@@ -817,30 +905,52 @@ def main(argv: list[str] | None = None) -> int:
 
     dest = args.out / VITA_DIR
     dest.mkdir(parents=True, exist_ok=True)
+    guard = CrashGuard(args.out)
     ex = Exported()
     started = time.time()
+    # A levels.json drafted during this run may be replaced by the final draft;
+    # one the user already had is only replaced with --regen-levels.
+    own_draft = args.regen_levels or not (dest / "levels.json").exists()
+
+    def checkpoint():
+        try:
+            write_manifest(dest, ex)
+            if own_draft:
+                write_levels(dest, ex, overwrite=True)
+        except Exception as exc:
+            log.error("checkpoint", exc)
+
     try:
         env = load_environment(data_dir)
         if not args.no_meta:
             attach_typetree_generator(env, game_dir)
 
         def all_items():
-            yield from collect_unity(env, ex.stats, ex.videos)
+            yield from collect_unity(env, ex.stats, ex.videos, guard)
+            guard.finish()
             yield from collect_loose_files(data_dir, ex.stats, ex.videos)
 
-        export_all(all_items(), dest, args.max_size, ex)
-        if not args.no_meta:
+        export_all(all_items(), dest, args.max_size, ex, checkpoint)
+        write_reports(dest, ex, own_draft)  # Vita data complete before the optional part
+        if args.no_meta:
+            pass
+        elif "META" in guard.skip:
+            log("Skipping out/meta: it crashed in an earlier run (delete skip-objects.txt to retry).")
+        else:
+            guard.enter("META", "scene/script dump")
             try:
-                dump_meta(env, dest, ex)
+                dump_meta(env, args.out / "meta", ex)
             except Exception as exc:
-                log.error("writing meta/ failed (the Vita data is still complete)", exc)
+                log.error("writing out/meta failed (the Vita data is still complete)", exc)
     except KeyboardInterrupt:
         log("Interrupted - writing what was exported so far.")
     except Exception as exc:
         log.error("unexpected error - writing what was exported so far", exc)
     finally:
-        # Always leave a usable manifest.json behind.
-        write_reports(dest, ex, args.regen_levels)
+        # Always leave a usable manifest.json behind. Only a crash of the
+        # process itself leaves the marker, so the next run skips that object.
+        guard.finish()
+        write_reports(dest, ex, own_draft)
 
     log()
     log("Summary:")
