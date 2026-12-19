@@ -22,6 +22,8 @@
 #include "game.hpp"
 #include "input.hpp"
 #include "json.hpp"
+#include "rail.hpp"
+#include "stage.hpp"
 
 // newlib heap for decoding. Textures themselves live in separate GPU memory
 // blocks allocated by vita2d, so this must not take all of the RAM.
@@ -41,6 +43,13 @@ struct SaveData {
     std::vector<bool> cleared;
     float music_volume = 0.8f;
     float sound_volume = 1.0f;
+    // original stages (rail shooter), indexed by stage number
+    static constexpr int kRailStages = 40;
+    std::vector<int> rail_best = std::vector<int>(kRailStages, 0);
+    std::vector<int> rail_stars = std::vector<int>(kRailStages, 0);
+    std::vector<int> rail_cloth = std::vector<int>(kRailStages, 0);
+    std::vector<bool> rail_cleared = std::vector<bool>(kRailStages, false);
+    int difficulty = 2;
 
     void load(size_t levels) {
         best.assign(levels, 0);
@@ -55,6 +64,13 @@ struct SaveData {
             best[i] = j["best"][i].integer(0);
             cleared[i] = j["cleared"][i].boolean(false);
         }
+        difficulty = j["difficulty"].integer(difficulty);
+        for (int i = 0; i < kRailStages; i++) {
+            rail_best[i] = j["rail_best"][i].integer(0);
+            rail_stars[i] = j["rail_stars"][i].integer(0);
+            rail_cloth[i] = j["rail_cloth"][i].integer(0);
+            rail_cleared[i] = j["rail_cleared"][i].boolean(false);
+        }
     }
 
     void save() const {
@@ -67,6 +83,18 @@ struct SaveData {
         for (bool v : cleared) c.push(Json::from(v));
         j.set("best", b);
         j.set("cleared", c);
+        j.set("difficulty", Json::from(static_cast<double>(difficulty)));
+        Json rb = Json::make_array(), rs = Json::make_array(), rc = Json::make_array(), rl = Json::make_array();
+        for (int i = 0; i < kRailStages; i++) {
+            rb.push(Json::from(static_cast<double>(rail_best[i])));
+            rs.push(Json::from(static_cast<double>(rail_stars[i])));
+            rc.push(Json::from(static_cast<double>(rail_cloth[i])));
+            rl.push(Json::from(static_cast<bool>(rail_cleared[i])));
+        }
+        j.set("rail_best", rb);
+        j.set("rail_stars", rs);
+        j.set("rail_cloth", rc);
+        j.set("rail_cleared", rl);
         if (!write_file(data_path("save.json"), j.dump())) log_printf("could not write save.json");
     }
 };
@@ -85,6 +113,21 @@ private:
     Input in_;
     Game *game_ = nullptr;
 
+    // Original stages converted by tools/stages (stages/ next to manifest.json).
+    bool rail_ = false;
+    GameData gdata_;
+    struct RailStage {
+        int index;
+        std::string file, name;
+    };
+    std::vector<RailStage> rail_stages_;
+    StageDef *stage_ = nullptr;
+    int stage_loaded_ = -1;
+    RailGame *rail_game_ = nullptr;
+    bool playing_rail_ = false;
+    Screen return_screen_ = Screen::Stages;
+    std::string stage_error_;
+
     Screen screen_ = Screen::Title;
     std::string error_;
     std::string found_;  // what is actually in the data folder (error screen)
@@ -96,6 +139,14 @@ private:
     bool quit_ = false;
 
     bool load_data();
+    bool load_rail_data();
+    StageDef *rail_stage(int list_index);
+    bool rail_unlocked(int list_index) const;
+    void update_rail_stages();
+    void draw_rail_stages();
+    void update_rail_gallery();
+    void draw_rail_gallery();
+    std::string menu_music() const;
     void menu_sound() { audio::play_sound(sfx_.menu, 0.6f); }
 
     void update(float dt);
@@ -124,7 +175,15 @@ bool App::load_data() {
         return false;
     }
     if (!assets_.load_manifest(error_)) return false;
-    if (!cfg_.load(error_)) return false;
+    rail_ = load_rail_data();
+    std::string cfg_error;
+    if (!cfg_.load(cfg_error)) {
+        if (!rail_) {
+            error_ = cfg_error;
+            return false;
+        }
+        log_printf("%s (not needed: the original stages are used)", cfg_error.c_str());
+    }
 
     sfx_.shot = audio::load_sound(assets_.sound_path(cfg_.sfx_shot));
     sfx_.hit = audio::load_sound(assets_.sound_path(cfg_.sfx_hit));
@@ -139,7 +198,7 @@ bool App::load_data() {
     assets_.mark_persistent(cfg_.title_logo);
 
     save_.load(cfg_.levels.size());
-    save_.unlocked = std::min(save_.unlocked, static_cast<int>(cfg_.levels.size()));
+    save_.unlocked = std::max(1, std::min(save_.unlocked, static_cast<int>(cfg_.levels.size())));
     audio::set_music_volume(save_.music_volume);
     audio::set_sound_volume(save_.sound_volume);
     return true;
@@ -152,7 +211,8 @@ void App::run() {
 
     if (load_data()) {
         game_ = new Game(assets_, cfg_, sfx_);
-        audio::play_music(assets_.music_path(cfg_.menu_music));
+        if (rail_) rail_game_ = new RailGame(assets_, gdata_);
+        audio::play_music(menu_music());
     } else {
         log_printf("data error: %s", error_.c_str());
         screen_ = Screen::Error;
@@ -178,6 +238,8 @@ void App::run() {
     audio::shutdown();
     draw::shutdown();
     delete game_;
+    delete rail_game_;
+    delete stage_;
 }
 
 void App::update(float dt) {
@@ -186,9 +248,21 @@ void App::update(float dt) {
             if (in_.hit(SCE_CTRL_START) || in_.confirm() || in_.cancel()) quit_ = true;
             break;
         case Screen::Title: update_title(); break;
-        case Screen::Stages: update_stages(); break;
+        case Screen::Stages:
+            if (rail_) {
+                update_rail_stages();
+            } else {
+                update_stages();
+            }
+            break;
         case Screen::Playing: update_playing(dt); break;
-        case Screen::Gallery: update_gallery(); break;
+        case Screen::Gallery:
+            if (rail_) {
+                update_rail_gallery();
+            } else {
+                update_gallery();
+            }
+            break;
         case Screen::Options: update_options(); break;
     }
 }
@@ -197,9 +271,27 @@ void App::draw() {
     switch (screen_) {
         case Screen::Error: draw_error(); break;
         case Screen::Title: draw_title(); break;
-        case Screen::Stages: draw_stages(); break;
-        case Screen::Playing: game_->draw(); break;
-        case Screen::Gallery: draw_gallery(); break;
+        case Screen::Stages:
+            if (rail_) {
+                draw_rail_stages();
+            } else {
+                draw_stages();
+            }
+            break;
+        case Screen::Playing:
+            if (playing_rail_) {
+                rail_game_->draw();
+            } else {
+                game_->draw();
+            }
+            break;
+        case Screen::Gallery:
+            if (rail_) {
+                draw_rail_gallery();
+            } else {
+                draw_gallery();
+            }
+            break;
         case Screen::Options: draw_options(); break;
     }
 }
@@ -230,7 +322,7 @@ void App::update_title() {
         menu_sound();
         switch (title_choice_) {
             case 0:
-                stage_choice_ = std::min(stage_choice_, save_.unlocked - 1);
+                if (!rail_) stage_choice_ = std::min(stage_choice_, save_.unlocked - 1);
                 screen_ = Screen::Stages;
                 break;
             case 1:
@@ -326,6 +418,26 @@ void App::draw_stages() {
 // -------------------------------------------------------------- playing
 
 void App::update_playing(float dt) {
+    if (playing_rail_) {
+        RailGame::Result rr = rail_game_->update(dt, in_);
+        if (rr == RailGame::Running) return;
+        if (rr == RailGame::Cleared && stage_) {
+            int i = stage_->index;
+            if (i >= 0 && i < SaveData::kRailStages) {
+                save_.rail_cleared[i] = true;
+                save_.rail_best[i] = std::max(save_.rail_best[i], rail_game_->score());
+                save_.rail_stars[i] = std::max(save_.rail_stars[i], rail_game_->stars());
+                save_.rail_cloth[i] = std::max(save_.rail_cloth[i], rail_game_->cloth_percent());
+                save_.save();
+            }
+            if (stage_choice_ + 1 < static_cast<int>(rail_stages_.size())) stage_choice_++;
+        }
+        playing_rail_ = false;
+        assets_.unload_level_textures();
+        audio::play_music(menu_music());
+        screen_ = return_screen_;
+        return;
+    }
     Game::Result r = game_->update(dt, in_);
     if (r == Game::Running) return;
     int lvl = game_->level();
@@ -337,7 +449,7 @@ void App::update_playing(float dt) {
         stage_choice_ = std::min(lvl + 1, static_cast<int>(cfg_.levels.size()) - 1);
     }
     assets_.unload_level_textures();
-    audio::play_music(assets_.music_path(cfg_.menu_music));
+    audio::play_music(menu_music());
     screen_ = Screen::Stages;
 }
 
@@ -423,6 +535,205 @@ void App::draw_options() {
         draw::rect(400, y - 18, 400 * values[i], 14, sel ? C_ACCENT : C_DIM);
     }
     draw::text(40, SCREEN_H - 16, C_DIM, 0.8f, "Left/Right: change   O: back");
+}
+
+
+// --------------------------------------------------------- original stages
+
+std::string App::menu_music() const {
+    if (rail_) {
+        auto it = gdata_.music_clips.find("MenuSound");
+        if (it != gdata_.music_clips.end()) {
+            std::string key = safe_name(it->second);
+            std::string p = assets_.music_path(key);
+            if (!p.empty()) return p;
+        }
+    }
+    return assets_.music_path(cfg_.menu_music);
+}
+
+bool App::load_rail_data() {
+    std::string dir = data_path("stages/");
+    if (!file_exists(dir + "game.json")) {
+        log_printf("no %sgame.json: using levels.json", dir.c_str());
+        return false;
+    }
+    std::string err;
+    if (!gdata_.load(dir, err)) {
+        log_printf("original stages not usable: %s", err.c_str());
+        return false;
+    }
+    for (int i = 0; i < SaveData::kRailStages; i++) {
+        std::string file = dir + "stage_" + std::to_string(i) + ".json";
+        std::string text;
+        if (!read_file(file, text)) continue;
+        // Only the name is needed for the list; the stage is parsed when chosen.
+        std::string name = "Stage " + std::to_string(i + 1);
+        size_t at = text.rfind("\"girl_name\":\"");
+        if (at != std::string::npos) {
+            at += 13;
+            size_t end = text.find('"', at);
+            if (end != std::string::npos) name = text.substr(at, end - at);
+        }
+        rail_stages_.push_back({i, file, name});
+    }
+    log_printf("%u original stages found", static_cast<unsigned>(rail_stages_.size()));
+    return !rail_stages_.empty();
+}
+
+StageDef *App::rail_stage(int list_index) {
+    if (list_index < 0 || list_index >= static_cast<int>(rail_stages_.size())) return nullptr;
+    if (stage_loaded_ == list_index) return stage_;
+    delete stage_;
+    stage_ = new StageDef();
+    stage_loaded_ = list_index;
+    stage_error_.clear();
+    if (!stage_->load(rail_stages_[list_index].file, stage_error_)) {
+        log_printf("%s", stage_error_.c_str());
+        delete stage_;
+        stage_ = nullptr;
+    }
+    return stage_;
+}
+
+bool App::rail_unlocked(int i) const {
+    // The first three girls are open, every cleared stage opens the next one.
+    if (i < 3) return true;
+    int prev = rail_stages_[i - 1].index;
+    return prev < SaveData::kRailStages && save_.rail_cleared[prev];
+}
+
+void App::update_rail_stages() {
+    int count = static_cast<int>(rail_stages_.size());
+    stage_choice_ = std::min(std::max(0, stage_choice_), count - 1);
+    int before = stage_choice_;
+    if (in_.hit(SCE_CTRL_UP) && stage_choice_ > 0) stage_choice_--;
+    if (in_.hit(SCE_CTRL_DOWN) && stage_choice_ < count - 1) stage_choice_++;
+    if (before != stage_choice_) {
+        menu_sound();
+        assets_.unload_level_textures();
+    }
+    int nd = static_cast<int>(gdata_.difficulty.size());
+    if (in_.hit(SCE_CTRL_LEFT) || in_.hit(SCE_CTRL_LTRIGGER)) {
+        save_.difficulty = (save_.difficulty + nd - 1) % nd;
+        menu_sound();
+    }
+    if (in_.hit(SCE_CTRL_RIGHT) || in_.hit(SCE_CTRL_RTRIGGER)) {
+        save_.difficulty = (save_.difficulty + 1) % nd;
+        menu_sound();
+    }
+    save_.difficulty = std::min(std::max(0, save_.difficulty), nd - 1);
+    if (in_.cancel()) {
+        menu_sound();
+        save_.save();
+        screen_ = Screen::Title;
+        return;
+    }
+    if (in_.confirm() && rail_unlocked(stage_choice_)) {
+        StageDef *st = rail_stage(stage_choice_);
+        if (!st) return;
+        menu_sound();
+        save_.save();
+        assets_.unload_level_textures();
+        rail_game_->start(st, save_.difficulty, false);
+        playing_rail_ = true;
+        return_screen_ = Screen::Stages;
+        screen_ = Screen::Playing;
+    }
+}
+
+void App::draw_rail_stages() {
+    draw_menu_background();
+    draw::text(40, 50, C_WHITE, 1.5f, "Select girl");
+    const GameData::Difficulty &d = gdata_.difficulty[std::min(save_.difficulty, static_cast<int>(gdata_.difficulty.size()) - 1)];
+    std::string dl = "< " + d.name + " >   lives " + std::to_string(d.lives);
+    draw::text(560, 50, C_ACCENT, 1.0f, dl, 2);
+    int count = static_cast<int>(rail_stages_.size());
+    int first = std::max(0, std::min(stage_choice_ - 4, count - 10));
+    for (int i = first; i < std::min(count, first + 10); i++) {
+        bool locked = !rail_unlocked(i);
+        bool sel = i == stage_choice_;
+        float y = 96 + (i - first) * 40;
+        if (sel) draw::rect(30, y - 28, 530, 38, RGBA8(70, 40, 110, 170));
+        int idx = rail_stages_[i].index;
+        std::string label = locked ? "???" : rail_stages_[i].name;
+        draw::text(46, y, locked ? C_LOCKED : (sel ? C_ACCENT : C_WHITE), 1.1f, label);
+        if (!locked && save_.rail_cleared[idx]) {
+            std::string stars(save_.rail_stars[idx], '*');
+            draw::text(400, y, RGBA8(255, 220, 90, 255), 1.0f, stars);
+            draw::text(550, y, C_DIM, 0.8f, std::to_string(save_.rail_best[idx]), 2);
+        }
+    }
+    if (rail_unlocked(stage_choice_)) {
+        StageDef *st = rail_stage(stage_choice_);
+        if (st) {
+            const Texture *t = assets_.texture(st->preview);
+            if (t) draw::fit(t, 590, 20, 350, SCREEN_H - 50);
+        } else {
+            draw::text(590, 200, C_ERROR, 0.8f, stage_error_);
+        }
+    }
+    draw::text(40, SCREEN_H - 14, C_DIM, 0.8f, "X: start   L/R: difficulty   O: back");
+}
+
+void App::update_rail_gallery() {
+    std::vector<int> cleared;
+    for (int i = 0; i < static_cast<int>(rail_stages_.size()); i++)
+        if (save_.rail_cleared[rail_stages_[i].index]) cleared.push_back(i);
+    if (in_.cancel()) {
+        assets_.unload_level_textures();
+        screen_ = Screen::Title;
+        return;
+    }
+    int n = static_cast<int>(cleared.size());
+    if (n == 0) return;
+    int before = gallery_index_;
+    if (in_.hit(SCE_CTRL_RIGHT) || in_.hit(SCE_CTRL_RTRIGGER) || in_.hit(SCE_CTRL_DOWN)) gallery_index_ = (gallery_index_ + 1) % n;
+    if (in_.hit(SCE_CTRL_LEFT) || in_.hit(SCE_CTRL_LTRIGGER) || in_.hit(SCE_CTRL_UP)) gallery_index_ = (gallery_index_ + n - 1) % n;
+    gallery_index_ = std::min(std::max(0, gallery_index_), n - 1);
+    if (before != gallery_index_) {
+        menu_sound();
+        assets_.unload_level_textures();
+    }
+    if (in_.confirm()) {
+        StageDef *st = rail_stage(cleared[gallery_index_]);
+        if (!st) return;
+        menu_sound();
+        assets_.unload_level_textures();
+        rail_game_->start(st, save_.difficulty, true);
+        playing_rail_ = true;
+        return_screen_ = Screen::Gallery;
+        screen_ = Screen::Playing;
+    }
+}
+
+void App::draw_rail_gallery() {
+    draw_menu_background();
+    draw::text(40, 50, C_WHITE, 1.5f, "Gallery");
+    std::vector<int> cleared;
+    for (int i = 0; i < static_cast<int>(rail_stages_.size()); i++)
+        if (save_.rail_cleared[rail_stages_[i].index]) cleared.push_back(i);
+    if (cleared.empty()) {
+        draw::text(SCREEN_W / 2, SCREEN_H / 2, C_WHITE, 1.1f, "Clear a stage to unlock it here.", 1);
+        draw::text(40, SCREEN_H - 14, C_DIM, 0.8f, "O: back");
+        return;
+    }
+    int n = static_cast<int>(cleared.size());
+    for (int k = 0; k < n && k < 10; k++) {
+        int i = cleared[(std::max(0, gallery_index_ - 4) + k) % n];
+        bool sel = i == cleared[gallery_index_];
+        float y = 96 + k * 40;
+        if (sel) draw::rect(30, y - 28, 530, 38, RGBA8(70, 40, 110, 170));
+        draw::text(46, y, sel ? C_ACCENT : C_WHITE, 1.1f, rail_stages_[i].name);
+        draw::text(550, y, C_DIM, 0.8f, std::to_string(save_.rail_cloth[rail_stages_[i].index]) + "%", 2);
+        if (k + 1 >= n) break;
+    }
+    StageDef *st = rail_stage(cleared[gallery_index_]);
+    if (st) {
+        const Texture *t = assets_.texture(st->preview);
+        if (t) draw::fit(t, 590, 20, 350, SCREEN_H - 50);
+    }
+    draw::text(40, SCREEN_H - 14, C_DIM, 0.8f, "X: view   Up/Down: browse   O: back");
 }
 
 // ---------------------------------------------------------------- error

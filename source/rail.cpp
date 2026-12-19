@@ -1,0 +1,1165 @@
+#include "rail.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+#include <vita2d.h>
+
+#include "audio.hpp"
+#include "common.hpp"
+#include "draw.hpp"
+
+namespace {
+
+// The PC camera shows 16 x 9 canvas units; on the 960 x 544 screen that is
+// 60 pixels per unit (a few pixels more are visible at the top and bottom).
+constexpr float PX = 60.0f;
+constexpr float DEG = 3.14159265f / 180.0f;
+constexpr float BULLET_SPEED = 33.0f / 1.11034f;  // bulletspeed of the pooled player shots
+constexpr int CLOTH_DAMAGE = 5;                   // DamageManager 1000 / 1000 * 5
+constexpr int ENEMY_DAMAGE = 1000;
+constexpr float CAMERA_TRIGGER = 0.6f;  // half size of the camera's trigger box
+constexpr float PLAYER_RADIUS = 0.12f;
+constexpr float BULLET_RADIUS = 0.09f;
+
+constexpr unsigned C_WHITE = RGBA8(255, 255, 255, 255);
+constexpr unsigned C_DIM = RGBA8(170, 175, 200, 255);
+constexpr unsigned C_ACCENT = RGBA8(255, 120, 200, 255);
+
+unsigned lerp_color(unsigned a, unsigned b, float t) {
+    unsigned out = 0;
+    for (int i = 0; i < 4; i++) {
+        float ca = (a >> (i * 8)) & 0xFF, cb = (b >> (i * 8)) & 0xFF;
+        out |= static_cast<unsigned>(ca + (cb - ca) * t) << (i * 8);
+    }
+    return out;
+}
+
+unsigned with_alpha(unsigned c, float a) {
+    float base = ((c >> 24) & 0xFF) * std::min(1.0f, std::max(0.0f, a));
+    return (c & 0x00FFFFFF) | (static_cast<unsigned>(base) << 24);
+}
+
+bool starts_with(const std::string &s, const std::string &p) {
+    return s.size() >= p.size() && s.compare(0, p.size(), p) == 0;
+}
+
+std::string lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+    return s;
+}
+
+const char *kSpikeAI[] = {"Spike1_CircleLeft_AI", "Spike2_Left_AI", "Spike3_Down_AI", "Spike4_Right_AI",
+                          "Spike5_CircleRight_AI"};
+
+}  // namespace
+
+RailGame::RailGame(Assets &assets, const GameData &data) : assets_(assets), data_(data) {
+    for (const auto &kv : assets_.manifest()["textures"].members()) tex_names_[lower(kv.first)] = kv.first;
+}
+
+float RailGame::rnd() {
+    rng_ ^= rng_ << 13;
+    rng_ ^= rng_ >> 17;
+    rng_ ^= rng_ << 5;
+    return (rng_ & 0xFFFFFF) / 16777216.0f;
+}
+
+// ------------------------------------------------------------------ assets
+
+const Texture *RailGame::tex(const std::string &name) {
+    if (name.empty()) return nullptr;
+    auto it = tex_names_.find(lower(name));
+    return assets_.texture(it == tex_names_.end() ? name : it->second);
+}
+
+void RailGame::sprite(const std::string &name, float x, float y, float w, float h, float rot_deg, unsigned color,
+                      bool flip) {
+    float r = std::max(w, h) * 0.75f;
+    if (x + r < 0 || x - r > SCREEN_W || y + r < 0 || y - r > SCREEN_H) return;
+    if (name.empty()) {
+        draw::rect(x - w / 2, y - h / 2, w, h, color);
+        return;
+    }
+    const Texture *t = tex(name);
+    if (!t || t->w <= 0 || t->h <= 0) return;
+    float scale_x = w / t->w, scale_y = h / t->h;
+    if (flip) scale_x = -scale_x;
+    vita2d_draw_texture_tint_scale_rotate(t->tex, x, y, scale_x, scale_y, -rot_deg * DEG, color);
+}
+
+int RailGame::sound(const std::string &keyword) {
+    auto it = sounds_.find(keyword);
+    if (it != sounds_.end()) return it->second;
+    int handle = -1;
+    auto clip = data_.sound_clips.find(keyword);
+    if (clip != data_.sound_clips.end() && !clip->second.empty()) {
+        std::string key = safe_name(clip->second);
+        std::string path = assets_.sound_path(key);
+        if (path.empty()) path = assets_.music_path(key);
+        if (!path.empty()) handle = audio::load_sound(path);
+        if (handle < 0) log_printf("sound %s (%s) not available", keyword.c_str(), key.c_str());
+    }
+    sounds_[keyword] = handle;
+    return handle;
+}
+
+void RailGame::play(const std::string &keyword, float volume) {
+    int h = sound(keyword);
+    if (h >= 0) audio::play_sound(h, volume);
+}
+
+std::string RailGame::music_path(const std::string &keyword) {
+    auto clip = data_.music_clips.find(keyword);
+    if (clip == data_.music_clips.end()) return "";
+    std::string key = safe_name(clip->second);
+    std::string path = assets_.music_path(key);
+    return path.empty() ? assets_.sound_path(key) : path;
+}
+
+// ------------------------------------------------------------------- setup
+
+void RailGame::start(const StageDef *stage, int difficulty, bool gallery) {
+    st_ = stage;
+    diff_index_ = std::max(0, std::min(difficulty, static_cast<int>(data_.difficulty.size()) - 1));
+    diff_ = data_.difficulty[diff_index_];
+    gallery_ = gallery;
+    paused_ = false;
+    time_ = 0;
+    score_ = 0;
+    stars_ = 0;
+    special_ = 0;
+    charges_ = diff_.name == "Easy" ? 1 : 0;
+    lives_ = diff_.lives;
+    dead_timer_ = 0;
+    invuln_ = 0;
+    fire_cd_ = 0;
+    flash_screen_ = 0;
+    shake_ = 0;
+    px_ = 0;
+    py_ = -2.5f;
+    pvx_ = 0;
+    player_visible_ = false;
+    bullets_.clear();
+    shots_.clear();
+    coins_.clear();
+    sparks_.clear();
+    volleys_.clear();
+    hidden_paths_.clear();
+    boss_enemy_ = -1;
+
+    float hp_mult = diff_.name == "Hard" ? 0.5f : (diff_.name == "Gentleman" ? 2.0f : 1.0f);
+    groups_.assign(st_->group_count, PartRt());
+    pieces_.assign(st_->piece_count, PartRt());
+    for (const GroupDef &gd : st_->groups) {
+        // GirlsClothes doubles the scene value in Start().
+        groups_[gd.id].hp = groups_[gd.id].max_hp = std::max(1, static_cast<int>(gd.hp * 2 * hp_mult));
+        for (const PieceDef &p : gd.pieces) {
+            if (p.id < 0 || p.id >= st_->piece_count) continue;
+            pieces_[p.id].hp = pieces_[p.id].max_hp = std::max(1, static_cast<int>(p.hp * 2 * hp_mult));
+        }
+    }
+
+    enemies_.clear();
+    total_enemy_score_ = 0;
+    for (const RailEnemyDef &d : st_->enemies) {
+        if (d.phase == 2) continue;  // summoned by scripts, not placed in the stage
+        EnemyRt e;
+        e.def = &d;
+        e.tmpl = &st_->templates[d.tmpl];
+        e.follow = !d.stopped;
+        for (const UnitDef &u : e.tmpl->units) {
+            UnitRt r;
+            r.hp = u.hp;
+            r.x = u.ox;
+            r.y = u.oy;
+            r.sprite = u.sprite;
+            if (u.stopped) e.follow = false;
+            e.units.push_back(r);
+            total_enemy_score_ += u.score;
+        }
+        if (!e.units.empty()) enemies_.push_back(e);
+    }
+
+    // Preload the sounds that are played during the fight.
+    for (const char *k : {"ClothDestroy", "SmallExplosion", "BigExplosion", "WarningBoss", "StarPickup",
+                          "SpecialUse", "NoSpecial", "PhotoSound", "GameOver", "OnPlayerDeath"})
+        sound(k);
+
+    cam_x_ = st_->cam_x;
+    cam_y_ = st_->cam_y;
+    if (gallery_) {
+        for (auto &g : groups_) g.alive = false;
+        for (auto &p : pieces_) p.alive = false;
+        for (auto &e : enemies_) e.state = 3;
+        enter(Photo);
+        audio::play_music(music_path("MenuSound"));
+        return;
+    }
+    std::string track = "GameSound" + std::to_string(static_cast<int>(rnd() * 2));
+    std::string m = music_path(track);
+    audio::play_music(m.empty() ? music_path("GameSound0") : m);
+    enter(Intro);
+    log_printf("rail stage %d started, difficulty %s, %u enemies", st_->index, diff_.name.c_str(),
+               static_cast<unsigned>(enemies_.size()));
+}
+
+void RailGame::enter(Phase p) {
+    static const char *names[] = {"intro", "go", "level", "warning", "boss", "boss dead", "results", "photo", "game over"};
+    int started = 0;
+    for (const EnemyRt &e : enemies_) started += e.state >= 2 ? 1 : 0;
+    log_printf("phase %s at %.1fs: camera %.2f,%.2f, %d/%u enemies appeared, score %d, clothes %d%%", names[p], time_,
+               cam_x_, cam_y_, started, static_cast<unsigned>(enemies_.size()), score_, cloth_percent());
+    phase_ = p;
+    phase_time_ = 0;
+    switch (p) {
+        case Intro:
+            player_visible_ = false;
+            if (st_->intro.empty()) {
+                enter(Go);
+                return;
+            }
+            set_path(st_->intro, false);
+            break;
+        case Go:
+            if (!st_->intro.empty()) {
+                cam_x_ = st_->intro.back().x;
+                cam_y_ = st_->intro.back().y;
+            }
+            player_visible_ = true;
+            px_ = 0;
+            py_ = -4.5f;
+            invuln_ = 1.7f;
+            break;
+        case Level:
+            set_path(st_->level, false);
+            break;
+        case Warning:
+            play("WarningBoss");
+            break;
+        case Boss: {
+            bullets_.clear();
+            volleys_.clear();
+            set_path(st_->boss, true);
+            for (size_t i = 0; i < enemies_.size(); i++) {
+                EnemyRt &e = enemies_[i];
+                if (e.def->phase == 1) {
+                    start_enemy(e);
+                    if (boss_enemy_ < 0 || e.def->boss) boss_enemy_ = static_cast<int>(i);
+                } else if (e.state < 3 && e.def->phase == 0 && e.state != 2) {
+                    e.state = 3;  // never reached
+                }
+            }
+            std::string m = music_path(st_->boss_music.empty() ? "BossSound" : st_->boss_music);
+            if (!m.empty()) audio::play_music(m);
+            break;
+        }
+        case BossDead:
+            bullets_to_coins();
+            volleys_.clear();
+            break;
+        case Results:
+            finish_results();
+            break;
+        case Photo:
+            player_visible_ = false;
+            bullets_.clear();
+            coins_.clear();
+            break;
+        case GameOver:
+            play("GameOver");
+            break;
+    }
+}
+
+void RailGame::set_path(const std::vector<Waypoint> &path, bool loop) {
+    mover_.path = &path;
+    mover_.next = 0;
+    mover_.wait = 0;
+    mover_.loop = loop;
+    mover_.done = path.empty();
+}
+
+void RailGame::move_camera(float dt, float mult) {
+    if (mover_.done || !mover_.path) return;
+    const std::vector<Waypoint> &p = *mover_.path;
+    if (mover_.wait > 0) {
+        mover_.wait -= dt;
+        if (mover_.wait > 0) return;
+        mover_.next++;
+        if (mover_.next >= p.size()) {
+            if (mover_.loop) {
+                mover_.next = 0;
+            } else {
+                mover_.done = true;
+                return;
+            }
+        }
+    }
+    const Waypoint &w = p[mover_.next];
+    // speedToNextWaypoint belongs to the waypoint the camera is leaving.
+    const Waypoint &from = mover_.next > 0 ? p[mover_.next - 1] : (mover_.loop ? p.back() : w);
+    float dx = w.x - cam_x_, dy = w.y - cam_y_;
+    float dist = std::sqrt(dx * dx + dy * dy);
+    float step = from.speed * mult * dt;
+    if (dist <= step) {
+        cam_x_ = w.x;
+        cam_y_ = w.y;
+        mover_.wait = std::max(0.0001f, w.wait);
+    } else {
+        cam_x_ += dx / dist * step;
+        cam_y_ += dy / dist * step;
+    }
+}
+
+int RailGame::cloth_percent() const {
+    int total = 0, gone = 0;
+    if (!st_) return 0;
+    for (const GroupDef &g : st_->groups) {
+        total++;
+        gone += groups_[g.id].alive ? 0 : 1;
+        for (const PieceDef &p : g.pieces) {
+            total++;
+            gone += pieces_[p.id].alive ? 0 : 1;
+        }
+    }
+    if (total == 0) return 0;
+    int pct = gone * 100 / total;
+    return pct > 97 ? 100 : pct;
+}
+
+void RailGame::finish_results() {
+    // Every enemy adds a sixth of its score to the star thresholds.
+    float step = std::max(1.0f, total_enemy_score_ * diff_.points / 6.0f);
+    stars_ = std::min(5, static_cast<int>(score_ / step));
+}
+
+// ------------------------------------------------------------------ update
+
+RailGame::Result RailGame::update(float dt, const Input &in) {
+    if (!st_) return Quit;
+    if (paused_) {
+        if (in.hit(SCE_CTRL_UP)) pause_choice_ = (pause_choice_ + 2) % 3;
+        if (in.hit(SCE_CTRL_DOWN)) pause_choice_ = (pause_choice_ + 1) % 3;
+        if (in.hit(SCE_CTRL_START) || in.cancel()) paused_ = false;
+        if (in.confirm()) {
+            paused_ = false;
+            if (pause_choice_ == 1) {
+                start(st_, diff_index_, gallery_);
+                return Running;
+            }
+            if (pause_choice_ == 2) return Quit;
+        }
+        return Running;
+    }
+    if (in.hit(SCE_CTRL_START) && phase_ != Intro && phase_ != Photo && phase_ != Results && phase_ != GameOver) {
+        paused_ = true;
+        pause_choice_ = 0;
+        return Running;
+    }
+
+    time_ += dt;
+    phase_time_ += dt;
+    float speed_mult = diff_.name == "Hard" ? 2.0f : 1.0f;
+    flash_screen_ = std::max(0.0f, flash_screen_ - dt * 3);
+    shake_ = std::max(0.0f, shake_ - dt);
+
+    switch (phase_) {
+        case Intro:
+            move_camera(dt, 1.0f);
+            if (mover_.done || in.hit(SCE_CTRL_START) || in.confirm()) enter(Go);
+            break;
+        case Go:
+            py_ = std::min(-2.5f, -4.5f + phase_time_ * 2.0f / 1.7f);
+            if (phase_time_ >= 1.7f) enter(Level);
+            break;
+        case Level:
+            move_camera(dt, speed_mult);
+            if (mover_.done) enter(Warning);
+            break;
+        case Warning:
+            if (phase_time_ > 2.3f) enter(Boss);
+            break;
+        case Boss:
+            move_camera(dt, 1.0f);
+            if (boss_enemy_ < 0 && phase_time_ > 3.0f) enter(BossDead);  // stage without a boss
+            break;
+        case BossDead:
+            if (phase_time_ > 1.5f) py_ += dt * 6;  // the ship flies off
+            if (phase_time_ > 4.0f) enter(Results);
+            break;
+        case Results:
+            if (phase_time_ > 1.0f && (in.confirm() || in.hit(SCE_CTRL_START))) enter(Photo);
+            break;
+        case Photo: {
+            float mx = in.lx, my = -in.ly;
+            if (in.down(SCE_CTRL_LEFT)) mx = -1;
+            if (in.down(SCE_CTRL_RIGHT)) mx = 1;
+            if (in.down(SCE_CTRL_UP)) my = 1;
+            if (in.down(SCE_CTRL_DOWN)) my = -1;
+            cam_x_ += mx * st_->free_speed * 0.6f * dt;
+            cam_y_ += my * st_->free_speed * 0.6f * dt;
+            cam_x_ = std::min(st_->free_max_x, std::max(st_->free_min_x, cam_x_));
+            cam_y_ = std::min(st_->free_max_y, std::max(st_->free_min_y, cam_y_));
+            if (in.confirm()) {
+                flash_screen_ = 1;
+                play("PhotoSound");
+            }
+            if (in.cancel() || in.hit(SCE_CTRL_START)) return gallery_ ? Quit : Cleared;
+            break;
+        }
+        case GameOver:
+            if (phase_time_ > 1.5f) {
+                if (in.confirm()) {
+                    start(st_, diff_index_, false);
+                    return Running;
+                }
+                if (in.cancel()) return Failed;
+            }
+            break;
+    }
+
+    if (phase_ == Go || phase_ == Level || phase_ == Warning || phase_ == Boss || phase_ == BossDead) {
+        if (phase_ != BossDead) update_player(dt, in);
+        update_shots(dt);
+        update_enemies(dt);
+        update_bullets(dt);
+        update_coins(dt);
+    }
+    update_sparks(dt);
+
+    // Animated skirt: toggles between its two frames (GirlSpriteSystem).
+    return Running;
+}
+
+void RailGame::update_player(float dt, const Input &in) {
+    if (dead_timer_ > 0) {
+        dead_timer_ -= dt;
+        if (dead_timer_ <= 0) {
+            if (lives_ <= 0) {
+                enter(GameOver);
+                return;
+            }
+            player_visible_ = true;
+            px_ = 0;
+            py_ = -2.5f;
+            invuln_ = 3.6f;
+        }
+        return;
+    }
+    invuln_ = std::max(0.0f, invuln_ - dt);
+    if (phase_ == Go) return;
+
+    float mx = in.lx, my = -in.ly;
+    if (in.down(SCE_CTRL_LEFT)) mx = -1;
+    if (in.down(SCE_CTRL_RIGHT)) mx = 1;
+    if (in.down(SCE_CTRL_UP)) my = 1;
+    if (in.down(SCE_CTRL_DOWN)) my = -1;
+    float len = std::sqrt(mx * mx + my * my);
+    if (len > 1) {
+        mx /= len;
+        my /= len;
+    }
+    float speed = data_.player_speed * 0.72f;
+    px_ = std::min(data_.max_x, std::max(data_.min_x, px_ + mx * speed * dt));
+    py_ = std::min(data_.max_y, std::max(data_.min_y, py_ + my * speed * dt));
+    pvx_ = mx;
+
+    fire_cd_ -= dt;
+    bool shooting = in.down(SCE_CTRL_SQUARE) || in.down(SCE_CTRL_CROSS) || in.down(SCE_CTRL_RTRIGGER);
+    if (shooting && fire_cd_ <= 0) {
+        fire_cd_ = data_.fire_rate;
+        shots_.push_back({px_, py_ + 0.2f});
+    }
+    if (in.hit(SCE_CTRL_TRIANGLE) || in.hit(SCE_CTRL_CIRCLE) || in.hit(SCE_CTRL_LTRIGGER)) use_special();
+}
+
+void RailGame::use_special() {
+    if (charges_ <= 0) {
+        play("NoSpecial");
+        return;
+    }
+    charges_--;
+    play("SpecialUse");
+    flash_screen_ = 1;
+    shake_ = 0.4f;
+    bullets_to_coins();
+    volleys_.clear();
+    for (EnemyRt &e : enemies_) {
+        if (e.state != 2 || e.def->boss || e.def->miniboss || e.def->phase == 1) continue;
+        for (UnitRt &u : e.units)
+            if (u.alive) kill_unit(e, u, true);
+    }
+}
+
+void RailGame::update_shots(float dt) {
+    for (size_t i = 0; i < shots_.size();) {
+        Shot &s = shots_[i];
+        s.y += BULLET_SPEED * dt;
+        bool gone = s.y > 5.5f;
+        // enemies first (they fly above the girl)
+        for (size_t k = 0; !gone && k < enemies_.size(); k++) {
+            EnemyRt &e = enemies_[k];
+            if (e.state != 2) continue;
+            for (size_t u = 0; u < e.units.size(); u++) {
+                UnitRt &r = e.units[u];
+                if (!r.alive) continue;
+                float ux, uy;
+                if (!unit_local(e, r, ux, uy)) continue;
+                const UnitDef &d = e.tmpl->units[u];
+                Box b{ux + d.col.cx, uy + d.col.cy, d.col.w, d.col.h, true};
+                if (!b.contains(s.x, s.y, 0.2f)) continue;
+                r.hp -= ENEMY_DAMAGE;
+                r.flash = 0.08f;
+                gone = true;
+                if (r.hp <= 0) kill_unit(e, r, true);
+                break;
+            }
+        }
+        if (!gone && hit_clothes(s.x + cam_x_, s.y + cam_y_)) gone = true;
+        if (gone) {
+            shots_[i] = shots_.back();
+            shots_.pop_back();
+        } else {
+            i++;
+        }
+    }
+}
+
+bool RailGame::deps_done(const GroupDef &g) const {
+    for (int d : g.depends)
+        if (d >= 0 && d < static_cast<int>(groups_.size()) && groups_[d].alive) return false;
+    return true;
+}
+
+bool RailGame::piece_open(const GroupDef &g, const PieceDef &p) const {
+    if (!groups_[g.id].alive || !pieces_[p.id].alive || !p.col.valid) return false;
+    if (g.under && phase_ != Boss && phase_ != BossDead) return false;
+    return deps_done(g);
+}
+
+bool RailGame::group_open(const GroupDef &g) const {
+    if (!groups_[g.id].alive || !g.col.valid) return false;
+    if (g.under && phase_ != Boss && phase_ != BossDead) return false;
+    for (const PieceDef &p : g.pieces)
+        if (pieces_[p.id].alive) return false;
+    return deps_done(g);
+}
+
+bool RailGame::hit_clothes(float x, float y) {
+    for (const GroupDef &g : st_->groups) {
+        for (const PieceDef &p : g.pieces) {
+            if (!piece_open(g, p) || !p.col.contains(x, y)) continue;
+            PartRt &r = pieces_[p.id];
+            r.hp -= CLOTH_DAMAGE;
+            r.flash = 0.04f;
+            groups_[g.id].flash = 0.04f;
+            if (r.hp <= 0) {
+                r.alive = false;
+                if (!p.skirt_to_disable.empty()) hidden_paths_.insert(p.skirt_to_disable);
+                explode(x - cam_x_, y - cam_y_, 0.6f, RGBA8(255, 230, 240, 255));
+                play("SmallExplosion", 0.5f);
+            }
+            return true;
+        }
+        if (group_open(g) && g.col.contains(x, y)) {
+            PartRt &r = groups_[g.id];
+            r.hp -= CLOTH_DAMAGE;
+            r.flash = 0.04f;
+            if (r.hp <= 0) {
+                r.alive = false;
+                play("RandomOnCrashClotch" + std::to_string(1 + static_cast<int>(rnd() * 10) % 10));
+                play("ClothDestroy");
+                bullets_to_coins();
+                score_ += static_cast<int>(10000 * diff_.points);
+                for (int n = 0; n < 24; n++) explode(x - cam_x_, y - cam_y_, 1.2f, RGBA8(255, 200, 230, 255));
+                shake_ = 0.25f;
+                if (diff_.name == "Gentleman" && g.date_over_on_gentleman) {
+                    lives_ = 0;
+                    player_visible_ = false;
+                    dead_timer_ = 1.5f;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RailGame::unit_local(const EnemyRt &e, const UnitRt &u, float &x, float &y) const {
+    if (e.follow) {
+        x = u.x;
+        y = u.y;
+    } else {
+        x = e.def->cx + u.x - cam_x_;
+        y = e.def->cy + u.y - cam_y_;
+    }
+    return true;
+}
+
+void RailGame::start_enemy(EnemyRt &e) {
+    e.state = 2;
+    e.age = 0;
+    e.chain = 0;
+    e.clip = nullptr;
+    if (!e.tmpl->chain.empty()) play_clip(e, e.tmpl->chain[0]);
+}
+
+void RailGame::play_clip(EnemyRt &e, const std::string &name) {
+    e.clip = data_.clip(name);
+    e.t = 0;
+    e.next_event = 0;
+    if (!e.clip) log_printf("animation clip %s missing", name.c_str());
+}
+
+void RailGame::update_enemies(float dt) {
+    for (size_t i = 0; i < enemies_.size(); i++) {
+        EnemyRt &e = enemies_[i];
+        if (e.state == 0) {
+            if (e.def->phase != 0 || phase_ != Level) continue;
+            if (!e.def->trigger.contains(cam_x_, cam_y_, CAMERA_TRIGGER)) continue;
+            e.state = 1;
+            e.delay = e.def->delay;
+        }
+        if (e.state == 1) {
+            e.delay -= dt;
+            if (e.delay > 0) continue;
+            start_enemy(e);
+        }
+        if (e.state != 2) continue;
+        e.age += dt;
+        for (UnitRt &u : e.units) u.flash = std::max(0.0f, u.flash - dt);
+
+        if (e.clip) {
+            e.t += dt;
+            while (e.next_event < e.clip->events.size() && e.clip->events[e.next_event].t <= e.t) {
+                const ClipEvent ev = e.clip->events[e.next_event++];
+                enemy_event(static_cast<int>(i), ev);
+                if (e.state != 2) break;
+            }
+            if (e.state != 2) continue;
+            if (e.t >= e.clip->length) {
+                if (e.chain + 1 < e.tmpl->chain.size()) {
+                    e.chain++;
+                    play_clip(e, e.tmpl->chain[e.chain]);
+                } else if (e.clip->loop || e.tmpl->chain_loops) {
+                    e.t = std::fmod(e.t, e.clip->length);
+                    e.next_event = 0;
+                } else {
+                    e.t = e.clip->length;
+                }
+            }
+            if (e.clip) {
+                for (size_t u = 0; u < e.units.size(); u++) {
+                    const UnitDef &d = e.tmpl->units[u];
+                    UnitRt &r = e.units[u];
+                    auto it = e.clip->tracks.find(d.path);
+                    if (it != e.clip->tracks.end()) {
+                        if (!it->second.x.empty()) r.x = it->second.x.eval(e.t);
+                        if (!it->second.y.empty()) r.y = it->second.y.eval(e.t);
+                    }
+                    for (const auto &kv : e.clip->tracks) {
+                        if (kv.second.sprites.empty()) continue;
+                        if (kv.first != d.path && !starts_with(kv.first, d.path + "/")) continue;
+                        for (const auto &k : kv.second.sprites)
+                            if (k.first <= e.t && !k.second.empty()) r.sprite = k.second;
+                    }
+                }
+            }
+        }
+        // Safety net for enemies whose script would have removed them.
+        bool any = false;
+        for (UnitRt &u : e.units) {
+            if (!u.alive) continue;
+            float x, y;
+            unit_local(e, u, x, y);
+            bool far = std::fabs(x) > 14 || std::fabs(y) > 10;
+            if (!(far && e.age > 3)) any = true;
+        }
+        if (!any || (e.age > 60 && e.def->phase == 0 && !e.def->miniboss)) e.state = 3;
+    }
+
+    for (size_t i = 0; i < volleys_.size();) {
+        Volley &v = volleys_[i];
+        v.timer -= dt;
+        if (v.timer <= 0) {
+            EnemyRt &e = enemies_[v.enemy];
+            const AttackDef &atk = e.tmpl->attacks[v.attack];
+            v.left--;
+            v.timer = atk.interval;
+            if (e.state == 2) {
+                for (size_t u = 0; u < e.units.size(); u++) {
+                    if (e.tmpl->units[u].path != atk.unit || !e.units[u].alive) continue;
+                    float ux, uy;
+                    unit_local(e, e.units[u], ux, uy);
+                    float ox = ux + atk.ox, oy = uy + atk.oy;
+                    float base = atk.aimed ? std::atan2(py_ - oy, px_ - ox) : -90 * DEG;
+                    // BulletMovement: red starts at 6 and slows to 3, blue flies at 3 (5 when
+                    // fast); every bullet that is not a "fast" one moves at half that speed.
+                    float sp = (atk.red ? 6.0f : (atk.fast ? 5.0f : 3.0f)) * (atk.fast ? 1.0f : 0.5f);
+                    for (int n = 0; n < atk.count; n++) {
+                        float ang = base + (n - (atk.count - 1) / 2.0f) * atk.off_angle * DEG;
+                        bullets_.push_back({ox, oy, std::cos(ang), std::sin(ang), sp, atk.red ? sp * 0.5f : sp, atk.red, 0});
+                    }
+                }
+            }
+            if (v.left <= 0 || e.state != 2) {
+                volleys_[i] = volleys_.back();
+                volleys_.pop_back();
+                continue;
+            }
+        }
+        i++;
+    }
+}
+
+void RailGame::enemy_event(int index, const ClipEvent &ev) {
+    EnemyRt &e = enemies_[index];
+    const std::string &fn = ev.fn;
+    if (fn == "DisableThis") {
+        e.state = 3;
+    } else if (fn == "NextAnim") {
+        if (e.chain + 1 < e.tmpl->chain.size()) e.chain++;
+        play_clip(e, e.tmpl->chain[e.chain]);
+    } else if (fn == "SetAI") {
+        // Spikes pick one of their flight patterns in script and fire once.
+        play_clip(e, kSpikeAI[static_cast<int>(rnd() * 5) % 5]);
+        for (size_t a = 0; a < e.tmpl->attacks.size(); a++) fire(index, static_cast<int>(a));
+    } else if (fn == "CallShoot") {
+        int n = static_cast<int>(e.tmpl->attacks.size());
+        if (ev.ival >= 0 && ev.ival < n) {
+            fire(index, ev.ival);
+        } else {
+            for (int a = 0; a < n; a++) fire(index, a);
+        }
+    } else if (fn == "CallEnemyAtack" || fn == "CallShootAll" || fn == "CallMainShoot") {
+        for (size_t a = 0; a < e.tmpl->attacks.size(); a++) fire(index, static_cast<int>(a));
+    } else if (fn == "SetAudioEffect" && !ev.sval.empty()) {
+        play(ev.sval);
+    }
+}
+
+void RailGame::fire(int enemy, int attack) {
+    if (phase_ != Level && phase_ != Boss) return;
+    const AttackDef &a = enemies_[enemy].tmpl->attacks[attack];
+    volleys_.push_back({enemy, attack, a.volley ? a.volley_count : 1, 0});
+}
+
+void RailGame::kill_unit(EnemyRt &e, UnitRt &u, bool give_coins) {
+    u.alive = false;
+    float x, y;
+    unit_local(e, u, x, y);
+    bool big = e.def->boss || e.def->miniboss || e.def->phase == 1;
+    for (int n = 0; n < (big ? 60 : 18); n++) explode(x, y, big ? 3.0f : 1.0f, RGBA8(255, 180, 80, 255));
+    play(big ? "BigExplosion" : "SmallExplosion", big ? 1.0f : 0.6f);
+    shake_ = std::max(shake_, big ? 0.6f : 0.1f);
+    const UnitDef &d = e.tmpl->units[&u - &e.units[0]];
+    if (give_coins) {
+        int coins = std::max(1, std::min(25, d.score / 1000));
+        for (int n = 0; n < coins; n++) {
+            float ang = rnd() * 6.2832f, sp = 1.5f + rnd() * 3;
+            coins_.push_back({x, y, std::cos(ang) * sp, std::sin(ang) * sp, 0});
+        }
+    }
+    bool all_dead = true;
+    for (const UnitRt &r : e.units) all_dead = all_dead && !r.alive;
+    if (all_dead) e.state = 3;
+    if (all_dead && phase_ == Boss && boss_enemy_ >= 0 && &e == &enemies_[boss_enemy_]) {
+        // other boss-phase enemies go down with it
+        for (EnemyRt &o : enemies_)
+            if (o.state == 2) o.state = 3;
+        flash_screen_ = 1;
+        enter(BossDead);
+    }
+}
+
+void RailGame::bullets_to_coins() {
+    for (const Bullet &b : bullets_) coins_.push_back({b.x, b.y, 0, 0.5f, 0.3f});
+    bullets_.clear();
+}
+
+void RailGame::update_bullets(float dt) {
+    bool can_hit = player_visible_ && dead_timer_ <= 0 && invuln_ <= 0 && phase_ != BossDead;
+    for (size_t i = 0; i < bullets_.size();) {
+        Bullet &b = bullets_[i];
+        b.age += dt;
+        if (b.red && b.speed > b.min_speed) b.speed = std::max(b.min_speed, b.speed / std::pow(1.05f, dt * 60));
+        b.x += b.vx * b.speed * dt;
+        b.y += b.vy * b.speed * dt;
+        bool gone = std::fabs(b.x) > 9 || std::fabs(b.y) > 5.5f;
+        if (!gone && can_hit) {
+            float dx = b.x - px_, dy = b.y - py_;
+            float r = PLAYER_RADIUS + BULLET_RADIUS;
+            if (dx * dx + dy * dy < r * r) {
+                gone = true;
+                hurt_player();
+                can_hit = false;
+            }
+        }
+        if (gone) {
+            bullets_[i] = bullets_.back();
+            bullets_.pop_back();
+        } else {
+            i++;
+        }
+    }
+    // touching an enemy also costs a life
+    if (can_hit) {
+        for (EnemyRt &e : enemies_) {
+            if (e.state != 2) continue;
+            for (size_t u = 0; u < e.units.size(); u++) {
+                if (!e.units[u].alive) continue;
+                float ux, uy;
+                unit_local(e, e.units[u], ux, uy);
+                const UnitDef &d = e.tmpl->units[u];
+                Box b{ux + d.col.cx, uy + d.col.cy, d.col.w * 0.7f, d.col.h * 0.7f, true};
+                if (b.contains(px_, py_)) {
+                    hurt_player();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+void RailGame::hurt_player() {
+    lives_--;
+    player_visible_ = false;
+    dead_timer_ = 2.0f;
+    for (int n = 0; n < 40; n++) explode(px_, py_, 2.0f, RGBA8(120, 200, 255, 255));
+    play("OnPlayerDeath");
+    play("BigExplosion", 0.7f);
+    shake_ = 0.5f;
+    if (lives_ <= 0) dead_timer_ = 2.5f;
+}
+
+void RailGame::update_coins(float dt) {
+    for (size_t i = 0; i < coins_.size();) {
+        Coin &c = coins_[i];
+        c.age += dt;
+        if (c.age < 0.5f || !player_visible_) {
+            c.vx *= std::pow(0.1f, dt);
+            c.vy *= std::pow(0.1f, dt);
+            c.vy -= 0.5f * dt;
+        } else {
+            float dx = px_ - c.x, dy = py_ - c.y;
+            float d = std::sqrt(dx * dx + dy * dy) + 0.001f;
+            float sp = std::min(25.0f, 6 + (c.age - 0.5f) * 30);
+            c.vx = dx / d * sp;
+            c.vy = dy / d * sp;
+        }
+        c.x += c.vx * dt;
+        c.y += c.vy * dt;
+        float dx = px_ - c.x, dy = py_ - c.y;
+        bool got = player_visible_ && dx * dx + dy * dy < 0.36f;
+        if (got) {
+            score_ += static_cast<int>(1000 * diff_.points);
+            special_ += diff_.name == "Hard" ? 0.012f : 0.008f;
+            if (special_ >= 1) {
+                special_ -= 1;
+                charges_++;
+            }
+            play("StarPickup", 0.4f);
+        }
+        if (got || c.age > 6) {
+            coins_[i] = coins_.back();
+            coins_.pop_back();
+        } else {
+            i++;
+        }
+    }
+}
+
+void RailGame::explode(float x, float y, float size, unsigned color) {
+    float ang = rnd() * 6.2832f, sp = (0.5f + rnd()) * size * 2.5f;
+    float life = 0.25f + rnd() * 0.45f;
+    sparks_.push_back({x, y, std::cos(ang) * sp, std::sin(ang) * sp, life, life, color, 3 + rnd() * 5 * size});
+}
+
+void RailGame::update_sparks(float dt) {
+    for (size_t i = 0; i < sparks_.size();) {
+        Spark &s = sparks_[i];
+        s.life -= dt;
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+        if (s.life <= 0) {
+            sparks_[i] = sparks_.back();
+            sparks_.pop_back();
+        } else {
+            i++;
+        }
+    }
+    for (auto &g : groups_) g.flash = std::max(0.0f, g.flash - dt);
+    for (auto &p : pieces_) p.flash = std::max(0.0f, p.flash - dt);
+}
+
+// -------------------------------------------------------------------- draw
+
+float RailGame::sx(float lx) const {
+    float shake = shake_ > 0 ? std::sin(time_ * 70) * shake_ * 8 : 0;
+    return SCREEN_W / 2.0f + lx * PX + shake;
+}
+
+float RailGame::sy(float ly) const {
+    float shake = shake_ > 0 ? std::cos(time_ * 53) * shake_ * 8 : 0;
+    return SCREEN_H / 2.0f - ly * PX + shake;
+}
+
+void RailGame::draw() {
+    if (!st_) return;
+    draw_background();
+    draw_girl();
+    if (phase_ != Photo && phase_ != Results) {
+        draw_reticles();
+        draw_enemies();
+        draw_player();
+    }
+    for (const Spark &s : sparks_) {
+        float a = s.life / s.max_life;
+        vita2d_draw_fill_circle(sx(s.x), sy(s.y), s.size * a, with_alpha(s.color, a));
+    }
+    if (flash_screen_ > 0) draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(255, 255, 255, static_cast<int>(flash_screen_ * 160)));
+    draw_hud();
+    draw_overlay();
+}
+
+void RailGame::draw_background() {
+    unsigned c = RGBA8(18, 10, 36, 255);
+    const auto &g = st_->bg_gradient;
+    if (!g.empty()) {
+        float t = std::fmod(time_ / st_->bg_duration, 1.0f);
+        c = g.front().second;
+        for (size_t i = 0; i + 1 < g.size(); i++) {
+            if (t >= g[i].first && t <= g[i + 1].first) {
+                float span = g[i + 1].first - g[i].first;
+                c = lerp_color(g[i].second, g[i + 1].second, span > 0 ? (t - g[i].first) / span : 0);
+                break;
+            }
+        }
+        if (t > g.back().first) c = g.back().second;
+    }
+    draw::rect(0, 0, SCREEN_W, SCREEN_H, c);
+    // Star particles drifting past the camera ("Stars" layer).
+    unsigned seed = 77;
+    for (int i = 0; i < 90; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        float x = (seed >> 8) % SCREEN_W;
+        seed = seed * 1664525u + 1013904223u;
+        float y0 = (seed >> 8) % SCREEN_H;
+        float depth = 0.3f + ((seed >> 4) % 100) / 140.0f;
+        float y = std::fmod(y0 + time_ * 40 * depth - cam_y_ * 8 * depth, static_cast<float>(SCREEN_H));
+        if (y < 0) y += SCREEN_H;
+        float xs = std::fmod(x - cam_x_ * 8 * depth, static_cast<float>(SCREEN_W));
+        if (xs < 0) xs += SCREEN_W;
+        draw::rect(xs, y, 2 * depth, 2 * depth + 3, RGBA8(255, 255, 255, static_cast<int>(100 * depth)));
+    }
+}
+
+void RailGame::draw_girl() {
+    bool skirt_frame = std::fmod(time_, 0.2f) < 0.1f;
+    for (const DrawItem &d : st_->girl_draw) {
+        if (d.group >= 0 && d.group < static_cast<int>(groups_.size()) && !groups_[d.group].alive) continue;
+        if (d.piece >= 0 && d.piece < static_cast<int>(pieces_.size()) && !pieces_[d.piece].alive) continue;
+        bool skirt = d.path.size() >= 9 && d.path.compare(d.path.size() - 9, 9, "SkirtAnim") == 0;
+        if (skirt && (hidden_paths_.count(d.path) || !skirt_frame)) continue;
+        sprite(d.sprite, wx(d.cx), wy(d.cy), d.w * PX, d.h * PX, d.rot, d.color, d.flip);
+    }
+    // hit flash: the white silhouette of the garment
+    for (const GroupDef &g : st_->groups) {
+        const PartRt &r = groups_[g.id];
+        if (!r.alive || r.flash <= 0 || g.flash_sprite.empty()) continue;
+        for (const DrawItem &d : st_->girl_draw) {
+            if (d.group == g.id && d.piece < 0 && d.sprite == g.sprite) {
+                sprite(g.flash_sprite, wx(d.cx), wy(d.cy), d.w * PX, d.h * PX, d.rot, RGBA8(255, 255, 255, 170), d.flip);
+                break;
+            }
+        }
+    }
+}
+
+void RailGame::draw_reticles() {
+    if (phase_ == Intro) return;
+    auto mark = [&](const Box &b, const PartRt &r) {
+        float x = wx(b.cx), y = wy(b.cy);
+        if (x < -40 || x > SCREEN_W + 40 || y < -40 || y > SCREEN_H + 40) return;
+        float k = 1.0f - static_cast<float>(r.hp) / r.max_hp;
+        unsigned c = lerp_color(RGBA8(255, 251, 99, 230), RGBA8(255, 0, 58, 230), k);
+        float size = 0.75f * PX * (1.0f + 0.08f * std::sin(time_ * 8));
+        sprite(data_.reticle_sprite, x, y, size, size, time_ * 40, c);
+        if (!tex(data_.reticle_sprite)) draw::frame(x - size / 2, y - size / 2, size, size, c, 2);
+    };
+    for (const GroupDef &g : st_->groups) {
+        for (const PieceDef &p : g.pieces)
+            if (piece_open(g, p)) mark(p.col, pieces_[p.id]);
+        if (group_open(g)) mark(g.col, groups_[g.id]);
+    }
+}
+
+void RailGame::draw_enemies() {
+    for (int pass = 0; pass < 2; pass++) {
+        for (const EnemyRt &e : enemies_) {
+            if (e.state != 2) continue;
+            for (size_t u = 0; u < e.units.size(); u++) {
+                const UnitRt &r = e.units[u];
+                if (!r.alive) continue;
+                const UnitDef &d = e.tmpl->units[u];
+                float x, y;
+                unit_local(e, r, x, y);
+                x += d.sx;
+                y += d.sy;
+                if (pass == 0) {
+                    if (d.shadow) sprite(r.sprite, sx(x - 0.09f), sy(y - 0.15f), d.sw * PX, d.sh * PX, 0,
+                                         RGBA8(0, 0, 0, 117), d.flip);
+                } else {
+                    unsigned c = r.flash > 0 ? RGBA8(255, 255, 255, 255) : d.color;
+                    sprite(r.sprite, sx(x), sy(y), d.sw * PX, d.sh * PX, 0, c, d.flip);
+                    if (r.flash > 0) sprite(r.sprite, sx(x), sy(y), d.sw * PX, d.sh * PX, 0, RGBA8(255, 120, 120, 160), d.flip);
+                    if (!tex(r.sprite)) vita2d_draw_fill_circle(sx(x), sy(y), d.col.w * PX / 2, RGBA8(200, 70, 90, 255));
+                }
+            }
+        }
+    }
+    // coins
+    for (const Coin &c : coins_) {
+        float a = c.age > 5 ? 6 - c.age : 1;
+        sprite(data_.coin_sprite, sx(c.x), sy(c.y), 0.5f * PX, 0.5f * PX, time_ * 180, with_alpha(C_WHITE, a));
+        if (!tex(data_.coin_sprite)) vita2d_draw_fill_circle(sx(c.x), sy(c.y), 8, RGBA8(255, 220, 80, 255));
+    }
+    // enemy bullets
+    std::string frame = data_.enemy_bullet_sprite;
+    if (!data_.enemy_bullet_frames.empty()) {
+        frame = data_.enemy_bullet_frames[static_cast<int>(time_ / 0.02f) % data_.enemy_bullet_frames.size()];
+    }
+    for (const Bullet &b : bullets_) {
+        unsigned c = b.red ? RGBA8(255, 110, 110, 255) : RGBA8(110, 190, 255, 255);
+        float size = 0.36f * PX;
+        sprite(frame, sx(b.x), sy(b.y), size, size, 0, c);
+        if (!tex(frame)) vita2d_draw_fill_circle(sx(b.x), sy(b.y), 6, c);
+    }
+}
+
+void RailGame::draw_player() {
+    for (const Shot &s : shots_) {
+        float x = sx(s.x), y = sy(s.y);
+        const Texture *t = tex(data_.bullet_sprite);
+        if (t) {
+            // the sprite points right; the shots fly up (rot -90 in the prefab)
+            for (int k = -1; k <= 1; k++) {
+                float w = (k == 0 ? 1.0f : 0.8f) * PX, h = (k == 0 ? 0.333f : 0.266f) * PX;
+                sprite(data_.bullet_sprite, x + k * 0.3f * PX, y + (k == 0 ? 0 : 5), w, h, 90, C_WHITE);
+            }
+        } else {
+            draw::rect(x - 2, y - 14, 4, 28, RGBA8(180, 240, 255, 255));
+        }
+    }
+    if (!player_visible_ || dead_timer_ > 0) return;
+    if (invuln_ > 0 && std::fmod(invuln_, 0.06f) < 0.03f) return;
+    const std::vector<std::string> *frames = &data_.ship_idle;
+    if (pvx_ < -0.3f && !data_.ship_left.empty()) frames = &data_.ship_left;
+    if (pvx_ > 0.3f && !data_.ship_right.empty()) frames = &data_.ship_right;
+    std::string name = frames->empty() ? "" : (*frames)[static_cast<int>(time_ * 10) % frames->size()];
+    float w = data_.ship_w * PX, h = data_.ship_h * PX;
+    if (tex(name)) {
+        sprite(name, sx(px_ - 0.081f), sy(py_ - 0.135f), w, h, 0, RGBA8(0, 0, 0, 117));
+        sprite(name, sx(px_), sy(py_), w, h, 0, C_WHITE);
+    } else {
+        float x = sx(px_), y = sy(py_);
+        vita2d_draw_fill_circle(x, y, 18, RGBA8(90, 200, 255, 255));
+        vita2d_draw_fill_circle(x, y - 10, 8, C_WHITE);
+    }
+}
+
+void RailGame::draw_hud() {
+    if (phase_ == Photo) {
+        draw::text(SCREEN_W / 2, SCREEN_H - 14, C_DIM, 0.8f,
+                   gallery_ ? "Stick/D-Pad: look around   X: photo   O: back"
+                            : "Stick/D-Pad: look around   X: photo   O: continue",
+                   1);
+        return;
+    }
+    if (phase_ == Intro) {
+        draw::text(SCREEN_W - 14, SCREEN_H - 14, C_DIM, 0.8f, "START: skip", 2);
+        draw::text(24, 40, C_WHITE, 1.4f, st_->girl_name);
+        return;
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%07d", std::min(score_, 9999999));
+    draw::text(14, 30, C_WHITE, 1.2f, buf);
+    // lives
+    const Texture *icon = tex(diff_.icon);
+    for (int i = 0; i < lives_ && i < 10; i++) {
+        float x = SCREEN_W - 28 - i * 30;
+        if (icon) {
+            sprite(diff_.icon, x, 24, 26, 26, 0, C_WHITE);
+        } else {
+            vita2d_draw_fill_circle(x, 22, 9, RGBA8(255, 120, 170, 255));
+        }
+    }
+    snprintf(buf, sizeof(buf), "Clothes %d%%", cloth_percent());
+    draw::text(SCREEN_W - 14, 64, C_ACCENT, 0.85f, buf, 2);
+    // special bar
+    draw::rect(14, SCREEN_H - 26, 200, 12, RGBA8(30, 20, 50, 200));
+    draw::rect(14, SCREEN_H - 26, 200 * std::min(1.0f, special_), 12, RGBA8(255, 120, 220, 255));
+    draw::frame(14, SCREEN_H - 26, 200, 12, RGBA8(255, 255, 255, 160), 1);
+    snprintf(buf, sizeof(buf), "x%d", charges_);
+    draw::text(222, SCREEN_H - 14, charges_ > 0 ? C_ACCENT : C_DIM, 0.9f, buf);
+    // boss health
+    if (phase_ == Boss && boss_enemy_ >= 0) {
+        const EnemyRt &b = enemies_[boss_enemy_];
+        int hp = 0, max_hp = 0;
+        for (size_t u = 0; u < b.units.size(); u++) {
+            max_hp += b.tmpl->units[u].hp;
+            if (b.units[u].alive) hp += std::max(0, b.units[u].hp);
+        }
+        if (max_hp > 0) {
+            draw::rect(280, 14, 400, 10, RGBA8(40, 10, 20, 200));
+            draw::rect(280, 14, 400.0f * hp / max_hp, 10, RGBA8(255, 60, 90, 255));
+        }
+    }
+}
+
+void RailGame::draw_overlay() {
+    auto panel = [](float h) {
+        draw::rect(0, SCREEN_H / 2 - h / 2, SCREEN_W, h, RGBA8(10, 5, 25, 200));
+    };
+    if (phase_ == Warning) {
+        if (std::fmod(phase_time_, 0.5f) < 0.35f) {
+            panel(90);
+            draw::text(SCREEN_W / 2, SCREEN_H / 2 + 18, RGBA8(255, 60, 80, 255), 2.4f, "WARNING", 1);
+        }
+    } else if (phase_ == Results) {
+        panel(260);
+        draw::text(SCREEN_W / 2, SCREEN_H / 2 - 80, C_WHITE, 1.6f, st_->girl_name, 1);
+        char buf[48];
+        snprintf(buf, sizeof(buf), "Score  %07d", score_);
+        draw::text(SCREEN_W / 2, SCREEN_H / 2 - 30, C_WHITE, 1.2f, buf, 1);
+        snprintf(buf, sizeof(buf), "Clothes removed  %d%%", cloth_percent());
+        draw::text(SCREEN_W / 2, SCREEN_H / 2 + 5, C_ACCENT, 1.1f, buf, 1);
+        int shown = std::min(stars_, static_cast<int>(phase_time_ / 0.6f));
+        for (int i = 0; i < 5; i++) {
+            float x = SCREEN_W / 2 - 120 + i * 60, y = SCREEN_H / 2 + 55;
+            const std::string &s = i < shown ? data_.star_full : data_.star_empty;
+            if (tex(s)) {
+                sprite(s, x, y, 46, 44, 0, C_WHITE);
+            } else {
+                vita2d_draw_fill_circle(x, y, 16, i < shown ? RGBA8(255, 220, 60, 255) : RGBA8(80, 80, 100, 255));
+            }
+        }
+        if (phase_time_ > 1.0f) draw::text(SCREEN_W / 2, SCREEN_H / 2 + 115, C_DIM, 0.85f, "X: photo mode", 1);
+    } else if (phase_ == GameOver) {
+        panel(150);
+        draw::text(SCREEN_W / 2, SCREEN_H / 2 - 10, RGBA8(255, 90, 120, 255), 2.2f, "DATE OVER", 1);
+        if (phase_time_ > 1.5f) draw::text(SCREEN_W / 2, SCREEN_H / 2 + 40, C_DIM, 0.9f, "X: try again   O: give up", 1);
+    } else if (phase_ == Go && phase_time_ < 1.2f) {
+        draw::text(SCREEN_W / 2, SCREEN_H / 2, C_WHITE, 2.2f, "GO!", 1);
+    }
+    if (paused_) {
+        panel(200);
+        static const char *items[] = {"Resume", "Restart stage", "Quit to menu"};
+        draw::text(SCREEN_W / 2, SCREEN_H / 2 - 50, C_WHITE, 1.4f, "Paused", 1);
+        for (int i = 0; i < 3; i++) {
+            draw::text(SCREEN_W / 2, SCREEN_H / 2 + i * 36, i == pause_choice_ ? C_ACCENT : C_WHITE, 1.1f, items[i], 1);
+        }
+    }
+}

@@ -33,6 +33,8 @@ add_executable(${PROJECT_NAME}
     source/config.cpp
     source/draw.cpp
     source/game.cpp
+    source/stage.cpp
+    source/rail.cpp
 )
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE VITA_VERSION_STRING="${VITA_VERSION}")
