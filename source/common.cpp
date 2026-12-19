@@ -2,9 +2,11 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <dirent.h>
 #include <sys/stat.h>
 
 static FILE *g_log = nullptr;
+static std::string g_root = DSW_DATA_DIR;
 
 void log_open() {
     mkdir("ux0:data", 0777);
@@ -27,8 +29,64 @@ void log_close() {
     g_log = nullptr;
 }
 
+bool locate_data_root() {
+    static const char *const kCandidates[] = {
+        DSW_DATA_DIR,
+        DSW_DATA_DIR "DeepSpaceWaifu/",
+        DSW_DATA_DIR "data/DeepSpaceWaifu/",
+        DSW_DATA_DIR "ux0/data/DeepSpaceWaifu/",
+        DSW_DATA_DIR "out/ux0/data/DeepSpaceWaifu/",
+        "ux0:data/data/DeepSpaceWaifu/",
+        "ux0:data/ux0/data/DeepSpaceWaifu/",
+        "ux0:data/out/ux0/data/DeepSpaceWaifu/",
+        "ux0:ux0/data/DeepSpaceWaifu/",
+        "ux0:out/ux0/data/DeepSpaceWaifu/",
+        "ux0:DeepSpaceWaifu/",
+        "ux0:data/deepspacewaifu/",
+    };
+    for (const char *dir : kCandidates) {
+        std::string manifest = std::string(dir) + "manifest.json";
+        bool found = file_exists(manifest);
+        log_printf("looking for %s: %s", manifest.c_str(), found ? "found" : "no");
+        if (found) {
+            g_root = dir;
+            if (g_root != DSW_DATA_DIR) {
+                log_printf("NOTE: data is in %s instead of %s - it works, but moving it is cleaner",
+                           dir, DSW_DATA_DIR);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+const std::string &data_root() { return g_root; }
+
 std::string data_path(const std::string &relative) {
-    return std::string(DSW_DATA_DIR) + relative;
+    return g_root + relative;
+}
+
+std::string list_dir(const std::string &path, int max_entries) {
+    DIR *d = opendir(path.c_str());
+    if (!d) return "(folder does not exist)";
+    std::string out;
+    int count = 0, total = 0;
+    while (struct dirent *e = readdir(d)) {
+        std::string name = e->d_name;
+        if (name == "." || name == "..") continue;
+        total++;
+        if (count >= max_entries) continue;
+        std::string full = path + name;
+        struct stat st;
+        bool is_dir = stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+        if (!out.empty()) out += ", ";
+        out += name + (is_dir ? "/" : "");
+        count++;
+    }
+    closedir(d);
+    if (total == 0) return "(empty)";
+    if (total > count) out += ", ... (" + std::to_string(total) + " entries)";
+    return out;
 }
 
 bool file_exists(const std::string &path) {

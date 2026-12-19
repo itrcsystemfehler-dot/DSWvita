@@ -87,6 +87,7 @@ private:
 
     Screen screen_ = Screen::Title;
     std::string error_;
+    std::string found_;  // what is actually in the data folder (error screen)
     float time_ = 0;
     int title_choice_ = 0;
     int stage_choice_ = 0;
@@ -117,6 +118,11 @@ private:
 };
 
 bool App::load_data() {
+    if (!locate_data_root()) {
+        error_ = "No manifest.json found. Contents of " DSW_DATA_DIR ":";
+        found_ = list_dir(DSW_DATA_DIR, 6);
+        return false;
+    }
     if (!assets_.load_manifest(error_)) return false;
     if (!cfg_.load(error_)) return false;
 
@@ -423,25 +429,39 @@ void App::draw_options() {
 
 void App::draw_error() {
     draw::starfield(time_, 0.3f);
-    draw::rect(60, 60, SCREEN_W - 120, SCREEN_H - 120, RGBA8(10, 14, 30, 230));
-    draw::frame(60, 60, SCREEN_W - 120, SCREEN_H - 120, C_ERROR);
-    draw::text(SCREEN_W / 2, 120, C_ERROR, 1.5f, "Game data not found", 1);
+    draw::rect(40, 40, SCREEN_W - 80, SCREEN_H - 80, RGBA8(10, 14, 30, 235));
+    draw::frame(40, 40, SCREEN_W - 80, SCREEN_H - 80, C_ERROR);
+    draw::text(SCREEN_W / 2, 92, C_ERROR, 1.5f, "Game data not found", 1);
     const char *lines[] = {
         "This VPK contains only the Vita engine, no game content.",
-        "Run the extractor on your PC with your own copy of",
-        "Deep Space Waifu, then copy the result to:",
-        "",
-        "    " DSW_DATA_DIR,
-        "",
-        "Details are in the README on GitHub.",
+        "Run the extractor on your PC, then copy its result so that",
+        "this file exists:",
+        "    " DSW_DATA_DIR "manifest.json",
+        "(gfx/, sfx/, music/ and levels.json sit next to it)",
     };
-    float y = 175;
+    float y = 140;
     for (const char *line : lines) {
-        draw::text(100, y, C_WHITE, 1.0f, line);
+        draw::text(70, y, C_WHITE, 0.95f, line);
         y += 30;
     }
-    draw::text(100, y + 10, C_DIM, 0.8f, error_);
-    draw::text(SCREEN_W / 2, SCREEN_H - 80, C_DIM, 0.9f, "Press any button to exit", 1);
+    // Show what is really there: usually a folder nested one level too deep.
+    y += 14;
+    draw::text(70, y, C_ERROR, 0.85f, error_);
+    y += 26;
+    std::string rest = found_;
+    for (int line = 0; line < 3 && !rest.empty(); line++) {
+        size_t cut = rest.size();
+        while (cut > 0 && draw::text_width(0.85f, rest.substr(0, cut)) > SCREEN_W - 170) {
+            size_t comma = rest.rfind(", ", cut - 1);
+            cut = (comma == std::string::npos || comma == 0) ? cut - 1 : comma + 1;
+        }
+        draw::text(90, y, C_ACCENT, 0.85f, rest.substr(0, cut));
+        rest = rest.substr(cut);
+        while (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+        y += 24;
+    }
+    draw::text(70, SCREEN_H - 92, C_DIM, 0.8f, "Searched paths are listed in " DSW_DATA_DIR "vita-log.txt");
+    draw::text(SCREEN_W / 2, SCREEN_H - 60, C_DIM, 0.9f, "Press any button to exit", 1);
 }
 
 }  // namespace
