@@ -52,6 +52,20 @@ Fehlen die Daten, zeigt das Spiel beim Start den Hinweis „Game data not found�
   Manchmal sperrt ein Virenscanner die Datei; dann hilft ein zweiter Versuch.
 - **Fehler bei `.venv`**: Lösch den Ordner `.venv` neben `Extract.bat` und starte das Skript neu.
 
+### „Game data not found“ / „manifest.json is missing“ auf der Vita
+
+Am Ende muss genau diese Datei existieren: `ux0:data/DeepSpaceWaifu/manifest.json`.
+Häufigster Fehler: Der Ordner landet eine Ebene zu tief. Die VPK legt
+`ux0:data/DeepSpaceWaifu` beim ersten Start leer an. Kopiert man in VitaShell
+*in* diesen Ordner hinein, entsteht `ux0:data/DeepSpaceWaifu/DeepSpaceWaifu/manifest.json`.
+
+So ist es richtig: In VitaShell nach `ux0:data/` gehen und den Ordner `DeepSpaceWaifu` aus
+`out/ux0/data/` **dort** einfügen. Oder per USB den ganzen Ordner `out/ux0/data` auf `ux0:data`
+ziehen. Ab dieser Version findet das Spiel die üblichen falschen Verschachtelungen auch
+selbst. Klappt es trotzdem nicht, zeigt der Fehlerbildschirm, was tatsächlich in
+`ux0:data/DeepSpaceWaifu/` liegt. Alle durchsuchten Pfade stehen in
+`ux0:data/DeepSpaceWaifu/vita-log.txt`.
+
 ## Steuerung
 
 | Taste | Funktion |
