@@ -872,6 +872,7 @@ void RailGame::update_coins(float dt) {
 }
 
 void RailGame::explode(float x, float y, float size, unsigned color) {
+    if (sparks_.size() >= 400) return;
     float ang = rnd() * 6.2832f, sp = (0.5f + rnd()) * size * 2.5f;
     float life = 0.25f + rnd() * 0.45f;
     sparks_.push_back({x, y, std::cos(ang) * sp, std::sin(ang) * sp, life, life, color, 3 + rnd() * 5 * size});
@@ -917,7 +918,8 @@ void RailGame::draw() {
     }
     for (const Spark &s : sparks_) {
         float a = s.life / s.max_life;
-        vita2d_draw_fill_circle(sx(s.x), sy(s.y), s.size * a, with_alpha(s.color, a));
+        float r = s.size * a;
+        draw::rect(sx(s.x) - r / 2, sy(s.y) - r / 2, r, r, with_alpha(s.color, a));
     }
     if (flash_screen_ > 0) draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(255, 255, 255, static_cast<int>(flash_screen_ * 160)));
     draw_hud();
@@ -1015,7 +1017,7 @@ void RailGame::draw_enemies() {
                     unsigned c = r.flash > 0 ? RGBA8(255, 255, 255, 255) : d.color;
                     sprite(r.sprite, sx(x), sy(y), d.sw * PX, d.sh * PX, 0, c, d.flip);
                     if (r.flash > 0) sprite(r.sprite, sx(x), sy(y), d.sw * PX, d.sh * PX, 0, RGBA8(255, 120, 120, 160), d.flip);
-                    if (!tex(r.sprite)) vita2d_draw_fill_circle(sx(x), sy(y), d.col.w * PX / 2, RGBA8(200, 70, 90, 255));
+                    if (!tex(r.sprite)) draw::rect(sx(x) - d.col.w * PX / 2, sy(y) - d.col.h * PX / 2, d.col.w * PX, d.col.h * PX, RGBA8(200, 70, 90, 255));
                 }
             }
         }
@@ -1024,7 +1026,7 @@ void RailGame::draw_enemies() {
     for (const Coin &c : coins_) {
         float a = c.age > 5 ? 6 - c.age : 1;
         sprite(data_.coin_sprite, sx(c.x), sy(c.y), 0.5f * PX, 0.5f * PX, time_ * 180, with_alpha(C_WHITE, a));
-        if (!tex(data_.coin_sprite)) vita2d_draw_fill_circle(sx(c.x), sy(c.y), 8, RGBA8(255, 220, 80, 255));
+        if (!tex(data_.coin_sprite)) draw::rect(sx(c.x) - 6, sy(c.y) - 6, 12, 12, RGBA8(255, 220, 80, 255));
     }
     // enemy bullets
     std::string frame = data_.enemy_bullet_sprite;
@@ -1035,7 +1037,7 @@ void RailGame::draw_enemies() {
         unsigned c = b.red ? RGBA8(255, 110, 110, 255) : RGBA8(110, 190, 255, 255);
         float size = 0.36f * PX;
         sprite(frame, sx(b.x), sy(b.y), size, size, 0, c);
-        if (!tex(frame)) vita2d_draw_fill_circle(sx(b.x), sy(b.y), 6, c);
+        if (!tex(frame)) draw::rect(sx(b.x) - 5, sy(b.y) - 5, 10, 10, c);
     }
 }
 
