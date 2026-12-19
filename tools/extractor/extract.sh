@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --disable-pip-version-check -q -r requirements.txt
+python -m pip install --disable-pip-version-check --no-cache-dir -q -r requirements.txt
 if [ $# -ge 1 ]; then
   python dsw_extract.py --game "$1" --out out
 else
