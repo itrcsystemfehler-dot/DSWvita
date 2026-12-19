@@ -21,8 +21,13 @@ already in the same space (no world conversion).  Camera speeds in the game
 are world units/s (CameraMovement uses transform.position); "speed_canvas"
 divides by the canvas scale.
 
-Sprites: every reference is written as the key safe_name(m_Name); each file has
-a "sprite_names" map key -> raw m_Name.
+Sprites: every reference is written as a key that is unique over the whole
+export: safe_name(m_Name) for the first sprite of that name (Sprite .asset files
+sorted by path, then image files), safe_name + "_" + GUID prefix for further
+sprites with the same name.  Each file has a "sprite_names" map key -> raw m_Name.
+sprites.json maps every key used to the texture file (relative to
+ExportedProject/Assets), the crop rect in its pixels (bottom-left origin),
+rotation, pivot, border, ppu and the raw m_RD / m_AtlasRD fields.
 """
 import argparse, json, math, os, re, sys
 
@@ -267,6 +272,39 @@ UI_FIDS = {-765806418: "Image", 708705254: "Text", 1297475563: "Button",
            -1862395651: "Selectable", 1679637790: "GridLayoutGroup"}
 
 
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".tga", ".psd", ".bmp", ".exr", ".tif", ".tiff")
+_NUM = r"([-\d.eE+]+)"
+
+
+def _render_data(block, idx):
+    """m_RD / m_AtlasRD block text -> dict (texture guid, textureRect, ...)"""
+    if not block:
+        return None
+    tex = re.search(r"\n    texture: \{fileID: (-?\d+)(?:, guid: (\w+))?", block)
+    tr = re.search(r"\n    textureRect:\s+serializedVersion: 2\s+x: " + _NUM + r"\s+y: " + _NUM +
+                   r"\s+width: " + _NUM + r"\s+height: " + _NUM, block)
+    tro = re.search(r"\n    textureRectOffset: \{x: " + _NUM + ", y: " + _NUM + r"\}", block)
+    aro = re.search(r"\n    atlasRectOffset: \{x: " + _NUM + ", y: " + _NUM + r"\}", block)
+    sr = re.search(r"\n    settingsRaw: (\d+)", block)
+    uv = re.search(r"\n    uvTransform: \{x: " + _NUM + ", y: " + _NUM + ", z: " + _NUM + ", w: " + _NUM + r"\}", block)
+    raw = int(sr.group(1)) if sr else 0
+    g = tex.group(2) if tex and tex.group(1) != "0" else None
+    return {"texture_guid": g,
+            "textureRect": [float(x) for x in tr.groups()] if tr else None,
+            "textureRectOffset": [float(x) for x in tro.groups()] if tro else None,
+            "atlasRectOffset": [float(x) for x in aro.groups()] if aro else None,
+            "settingsRaw": raw,
+            # SpriteSettings bitfield: packed (bit 0), packingMode (bit 1), packingRotation (bits 2-5), meshType (bit 6)
+            "packed": raw & 1, "packingMode": (raw >> 1) & 1, "rotation": (raw >> 2) & 15, "meshType": (raw >> 6) & 1,
+            "uvTransform": [float(x) for x in uv.groups()] if uv else None}
+
+
+def _strip_guid(rd):
+    if not rd:
+        return None
+    return {k: v for k, v in rd.items() if k != "texture_guid"}
+
+
 class Index:
     def __init__(self, export):
         self.export = export
@@ -289,6 +327,47 @@ class Index:
         self._mats = {}
         self._assets = {}
         self.used_sprites = {}
+        self._keys = None
+
+    # -- unique, deterministic keys over the whole export --------------------
+    def _build_keys(self):
+        """safe_name(name) for the first sprite/texture of that name (sorted by
+        path: Sprite .asset files first, then image files), safe_name + '_' +
+        guid prefix for every further one with the same name."""
+        cands = []
+        for g, p in self.guid.items():
+            ext = os.path.splitext(p)[1].lower()
+            rel = os.path.relpath(p, self.assets).replace("\\", "/")
+            if ext == ".asset":
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        head = fh.read(800)
+                except OSError:
+                    continue
+                if "--- !u!213 " not in head:
+                    continue
+                m = re.search(r"\n  m_Name: (.*)", head)
+                nm = str(scalar(m.group(1))) if m else os.path.splitext(os.path.basename(p))[0]
+                cands.append((0, rel, g, nm))
+            elif ext in IMAGE_EXT:
+                cands.append((1, rel, g, os.path.splitext(os.path.basename(p))[0]))
+        cands.sort()
+        keys, taken = {}, set()
+        for _, rel, g, nm in cands:
+            k = safe_name(nm) or "sprite"
+            if k in taken:
+                n = 6
+                while ("%s_%s" % (k, g[:n])) in taken:
+                    n += 2
+                k = "%s_%s" % (k, g[:n])
+            taken.add(k)
+            keys[g] = k
+        self._keys = keys
+
+    def key_of(self, guid):
+        if self._keys is None:
+            self._build_keys()
+        return self._keys.get(guid) or safe_name(self.name_of(guid) or guid)
 
     def path(self, guid):
         return self.guid.get(guid)
@@ -314,27 +393,37 @@ class Index:
         info = None
         if p and p.endswith(".asset"):
             try:
-                txt = open(p, encoding="utf-8", errors="replace").read(6000)
+                txt = open(p, encoding="utf-8", errors="replace").read()
             except OSError:
                 txt = ""
             if "\nSprite:" in txt:
-                nm = re.search(r"\n  m_Name: (.*)", txt)
-                tex = re.search(r"texture: \{fileID: -?\d+, guid: (\w+)", txt)
-                r = re.search(r"m_Rect:\s+serializedVersion: 2\s+x: ([-\d.eE]+)\s+y: ([-\d.eE]+)\s+width: ([-\d.eE]+)\s+height: ([-\d.eE]+)", txt)
-                ppu = re.search(r"m_PixelsToUnits: ([-\d.eE]+)", txt)
-                piv = re.search(r"m_Pivot: \{x: ([-\d.eE]+), y: ([-\d.eE]+)\}", txt)
-                bd = re.search(r"m_Border: \{x: ([-\d.eE]+), y: ([-\d.eE]+), z: ([-\d.eE]+), w: ([-\d.eE]+)\}", txt)
+                i_rd = txt.find("\n  m_RD:")
+                i_at = txt.find("\n  m_AtlasRD:")
+                head = txt[:i_rd] if i_rd > 0 else txt
+                nm = re.search(r"\n  m_Name: (.*)", head)
+                r = re.search(r"m_Rect:\s+serializedVersion: 2\s+x: ([-\d.eE]+)\s+y: ([-\d.eE]+)\s+width: ([-\d.eE]+)\s+height: ([-\d.eE]+)", head)
+                ppu = re.search(r"m_PixelsToUnits: ([-\d.eE]+)", head)
+                piv = re.search(r"m_Pivot: \{x: ([-\d.eE]+), y: ([-\d.eE]+)\}", head)
+                bd = re.search(r"m_Border: \{x: ([-\d.eE]+), y: ([-\d.eE]+), z: ([-\d.eE]+), w: ([-\d.eE]+)\}", head)
+                rd = _render_data(txt[i_rd:i_at] if 0 < i_rd < i_at else txt[i_rd:] if i_rd > 0 else "", self)
+                ard = _render_data(txt[i_at:] if i_at > 0 else "", self)
                 name = scalar(nm.group(1)) if nm else self.name_of(g)
+                use = ard if ard and ard.get("texture_guid") else rd
                 info = {"name": str(name),
-                        "texture": self.name_of(tex.group(1)) if tex else None,
+                        "texture": self.name_of(use["texture_guid"]) if use and use.get("texture_guid") else None,
                         "rect": [float(x) for x in r.groups()] if r else None,
                         "ppu": float(ppu.group(1)) if ppu else None,
                         "pivot": [float(x) for x in piv.groups()] if piv else None,
-                        "border": [float(x) for x in bd.groups()] if bd else None}
-        elif p and os.path.splitext(p)[1].lower() in (".png", ".jpg", ".tga", ".psd"):
-            info = {"name": self.name_of(g), "texture": self.name_of(g), "rect": None, "ppu": None, "pivot": None, "border": None}
+                        "border": [float(x) for x in bd.groups()] if bd else None,
+                        "kind": "sprite", "file": self.rel(g), "rd": rd,
+                        "atlas_rd": ard if ard and ard.get("texture_guid") else None,
+                        "crop_from": "m_AtlasRD" if use is ard else "m_RD"}
+        elif p and os.path.splitext(p)[1].lower() in IMAGE_EXT:
+            info = {"name": self.name_of(g), "texture": self.name_of(g), "rect": None, "ppu": None, "pivot": None,
+                    "border": None, "kind": "texture", "file": self.rel(g)}
         if info:
-            info["key"] = safe_name(info["name"])
+            info["key"] = self.key_of(g)
+            info["guid"] = g
         self._sprites[g] = info
         return info
 
@@ -348,24 +437,54 @@ class Index:
         return s["key"]
 
     def material_texture(self, ref):
-        """material ref -> (material name, main texture name)"""
+        """material ref -> (material name, main texture name, main texture guid)"""
         if not isinstance(ref, dict) or not ref.get("guid"):
-            return None, None
+            return None, None, None
         g = ref["guid"]
         if g in self._mats:
             return self._mats[g]
         p = self.guid.get(g)
-        res = (self.name_of(g), None)
+        res = (self.name_of(g), None, None)
         if p and p.endswith(".mat"):
             try:
                 txt = open(p, encoding="utf-8", errors="replace").read()
                 m = re.search(r"_MainTex:\s+m_Texture: \{fileID: -?\d+(?:, guid: (\w+))?", txt)
                 if m and m.group(1):
-                    res = (self.name_of(g), self.name_of(m.group(1)))
+                    res = (self.name_of(g), self.name_of(m.group(1)), m.group(1))
             except OSError:
                 pass
         self._mats[g] = res
         return res
+
+    def texture_key(self, guid, names=None):
+        """plain (non-sprite) texture referenced directly, e.g. by a material"""
+        s = self.sprite({"fileID": 2800000, "guid": guid})
+        if not s:
+            return None
+        if names is not None:
+            names[s["key"]] = s["name"]
+        self.used_sprites[s["key"]] = s
+        return s["key"]
+
+    def sprites_json(self):
+        out = {}
+        for k in sorted(self.used_sprites):
+            s = self.used_sprites[k]
+            e = {"name": s["name"], "kind": s.get("kind"), "asset": s.get("file")}
+            if s.get("kind") == "sprite":
+                use = s["atlas_rd"] if s.get("atlas_rd") else s.get("rd")
+                e.update({"texture": self.rel(use["texture_guid"]) if use and use.get("texture_guid") else None,
+                          "rect": use.get("textureRect") if use else None,
+                          "rect_origin": "bottom-left, pixels of the texture file",
+                          "rotation": use.get("rotation") if use else 0,
+                          "crop_from": s.get("crop_from"),
+                          "sprite_rect": s.get("rect"), "pivot": s.get("pivot"), "border": s.get("border"),
+                          "ppu": s.get("ppu"),
+                          "m_RD": _strip_guid(s.get("rd")), "m_AtlasRD": _strip_guid(s.get("atlas_rd"))})
+            else:
+                e.update({"texture": s.get("file"), "rect": None})
+            out[k] = e
+        return out
 
     def asset_doc(self, guid):
         """first document of a single-doc asset (.asset, .anim)"""
@@ -865,13 +984,11 @@ def particle_info(scn, tid, root, names):
         out["render_mode"] = rd.get("m_RenderMode")
         mats = rd.get("m_Materials") or []
         if mats:
-            mn, tx = scn.idx.material_texture(mats[0])
+            mn, tx, tg = scn.idx.material_texture(mats[0])
             out["material"] = mn
             out["texture"] = tx
-            if tx:
-                k = safe_name(tx)
-                names.setdefault(k, tx)
-                out["texture_key"] = k
+            if tg:
+                out["texture_key"] = scn.idx.texture_key(tg, names)
     if not scn.active_in(tid, root):
         out["active"] = False
     return {k: v for k, v in out.items() if v is not None}
@@ -2012,6 +2129,13 @@ def main(argv=None):
         menu = Scene(menu_path, idx) if menu_path else None
         game = build_game(idx, first_scene, menu, anims)
         sizes["game.json"] = dump_json(os.path.join(out, "game.json"), game)
+    sp = idx.sprites_json()
+    sizes["sprites.json"] = dump_json(os.path.join(out, "sprites.json"),
+                                      {"format": 1, "note": "key -> texture file (relative to ExportedProject/Assets), "
+                                       "rect [x,y,w,h] in pixels of that file with bottom-left origin, rotation = "
+                                       "SpriteSettings packingRotation (0 none, 1 flipH, 2 flipV, 3 rot180, 4 rot90). "
+                                       "kind 'texture' = whole image file.", "sprites": sp})
+    print("sprites.json: %d keys (%d atlas crops)" % (len(sp), sum(1 for v in sp.values() if v.get("rect"))))
     for k, v in sizes.items():
         print("%-16s %9d bytes" % (k, v))
     return 0

@@ -81,12 +81,16 @@ class Writer:
         self.textures, self.sounds, self.music, self.scale = {}, {}, {}, {}
         self.stats = Counter()
         self.lines = []
+        self.reserved = set()        # lower-case keys owned by sprites.json
+        self.reserved_assets = set()  # asset paths (relative to Assets) already exported via sprites.json
         for sub in ("gfx", "sfx", "music"):
             os.makedirs(os.path.join(out, sub), exist_ok=True)
 
     def unique(self, key, *tables):
+        reserved = self.reserved if any(t is self.textures for t in tables) else ()  # sprites.json keys are texture keys only
+
         def used(k):
-            return any(k.lower() in (t.lower() for t in table) for table in tables)
+            return k.lower() in reserved or any(k.lower() in (t.lower() for t in table) for table in tables)
         if not used(key):
             return key
         n = 2
@@ -140,6 +144,52 @@ def crop_sprite(atlas, rd, full_w, full_h):
     return canvas, s
 
 
+def export_sprites_json(assets, path, w):
+    """Export every key of dsw_stages.py's sprites.json under exactly that key,
+    cut from exactly that texture and rect.  These keys are reserved: the
+    generic pass below never gives them to another sprite or texture."""
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    with open(path, encoding="utf-8") as fh:
+        table = json.load(fh)
+    table = table.get("sprites", table)
+    w.reserved = {k.lower() for k in table}
+    cache = {}
+    for key in sorted(table):
+        e = table[key]
+        if e.get("asset"):
+            w.reserved_assets.add(e["asset"].replace("\\", "/").lower())
+        tex = e.get("texture")
+        p = os.path.join(assets, *tex.split("/")) if tex else None
+        if not p or not os.path.exists(p):
+            w.stats["sprites.json keys whose texture is missing"] += 1
+            print("sprites.json %s: texture %r missing" % (key, tex), file=sys.stderr)
+            continue
+        try:
+            if p not in cache:
+                if len(cache) > 6:
+                    cache.clear()
+                with Image.open(p) as im:
+                    cache[p] = im.convert("RGBA")
+            img = cache[p]
+            if e.get("kind") == "sprite" and e.get("rect"):
+                src = e.get(e.get("crop_from") or "m_RD") or {}
+                rd = {"rect": e["rect"], "offset": src.get("textureRectOffset") or [0.0, 0.0],
+                      "settings": src.get("settingsRaw", 0)}
+                full = e.get("sprite_rect") or [0, 0, e["rect"][2], e["rect"][3]]
+                img, _ = crop_sprite(img, rd, full[2], full[3])
+                src_txt = "sprites.json crop of " + os.path.basename(p)
+            else:
+                img = img.copy()
+                src_txt = "sprites.json texture " + tex
+        except Exception as exc:
+            w.stats["sprites.json keys failed"] += 1
+            print("sprites.json %s: %s" % (key, exc), file=sys.stderr)
+            continue
+        w.image(key, img, src_txt)
+        w.stats["sprites.json keys exported"] += 1
+
+
 def export_images(assets, guid, w):
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None
@@ -168,6 +218,8 @@ def export_images(assets, guid, w):
             continue
         if not text.startswith("%YAML") or "\nSprite:" not in text:
             continue
+        if os.path.relpath(p, assets).replace("\\", "/").lower() in w.reserved_assets:
+            continue  # already exported under its sprites.json key
         nm = re.search(r"\n  m_Name: (.*)", text)
         name = nm.group(1).strip().strip("'\"") if nm else os.path.splitext(os.path.basename(p))[0]
         full = rect_after(text, "m_Rect")
@@ -192,7 +244,7 @@ def export_images(assets, guid, w):
                 w.stats["sprites whose texture is missing"] += 1
                 continue
             img, settings = crop_sprite(atlas, rd, full[2], full[3])
-            if settings & 2:
+            if (settings & 1) and not (settings & 2):  # packed with packingMode Tight (bit 1 = 0)
                 w.stats["sprites with tight packing (may show neighbours)"] += 1
         except Exception as exc:  # one broken sprite must not stop the run
             w.stats["sprites failed"] += 1
@@ -209,6 +261,8 @@ def export_images(assets, guid, w):
         name = os.path.splitext(os.path.basename(p))[0]
         if name.startswith("SpriteAtlasTexture"):
             continue
+        if os.path.relpath(p, assets).replace("\\", "/").lower() in w.reserved_assets:
+            continue  # already exported under its sprites.json key
         key = safe_name(strip_ripper_suffix(name))
         if key.lower() in (k.lower() for k in w.textures):
             continue  # a sprite of the same name already covers it
@@ -259,6 +313,7 @@ def main(argv=None):
     ap.add_argument("--out", required=True, help="Vita data folder to write (…/ux0/data/DeepSpaceWaifu)")
     ap.add_argument("--max-size", type=int, default=1536, help="shrink larger images (Vita memory), default 1536")
     ap.add_argument("--no-audio", action="store_true")
+    ap.add_argument("--sprites", help="sprites.json from dsw_stages.py: export these keys exactly as listed")
     a = ap.parse_args(argv)
     export = os.path.abspath(a.export)
     assets = os.path.join(export, "Assets")
@@ -271,6 +326,9 @@ def main(argv=None):
     print("indexing", export, flush=True)
     guid = index_guids(assets)
     w = Writer(out, a.max_size)
+    if a.sprites:
+        print("sprites.json ...", flush=True)
+        export_sprites_json(assets, a.sprites, w)
     print("images ...", flush=True)
     export_images(assets, guid, w)
     if not a.no_audio:

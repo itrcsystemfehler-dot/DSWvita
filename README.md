@@ -95,10 +95,12 @@ Die Stage-Daten liest `dsw_stages.py` aus einem **AssetRipper-Export** des Spiel
    exportieren.
 2. Den Ordner `ExportedProject` auf `Stages.bat` ziehen (liegt in `DSW-Vita-Extractor.zip`).
    Oder: `python dsw_stages.py --export "…/ExportedProject" --out out/ux0/data/DeepSpaceWaifu/stages`
+   `Stages.bat` erzeugt dabei auch Grafiken, Sounds und `manifest.json` direkt aus dem Export
+   (`dsw_ripper_assets.py`). Der UnityPy-Extraktor ist damit nicht mehr nötig.
 3. `out/ux0` wie beim Extraktor nach `ux0:` kopieren. Danach gibt es
    `ux0:data/DeepSpaceWaifu/stages/game.json`, `anims.json` und `stage_0.json` … `stage_19.json`.
 
-Die Grafiken und Sounds kommen weiterhin vom normalen Extraktor. Liegt `stages/` auf der
+Liegt `stages/` auf der
 Vita, nutzt die VPK automatisch die Original-Stages, sonst das alte Zielschießen mit `levels.json`.
 
 ### Steuerung (Original-Stages)
