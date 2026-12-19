@@ -567,16 +567,20 @@ def main():
 
     # sprites used by the menu -> sprites.json (same keys as dsw_stages.py)
     sp_path = os.path.join(out, "sprites.json")
-    sj = {}
+    doc = {}
     if os.path.isfile(sp_path):
         with open(sp_path, encoding="utf-8") as f:
-            sj = json.load(f)
+            doc = json.load(f)
+    # dsw_stages.py writes {"format", "note", "sprites": {key: ...}}
+    if not isinstance(doc.get("sprites"), dict):
+        doc = {"format": 1, "sprites": {}}
+    sj = doc["sprites"]
     added = 0
     for k, v in idx.sprites_json().items():
         if k not in sj:
             sj[k] = v
             added += 1
-    d.dump_json(sp_path, sj)
+    d.dump_json(sp_path, doc)
     print("sprites.json: %d menu sprites added (%d keys)" % (added, len(sj)))
 
     fonts_out = a.fonts or os.path.join(os.path.dirname(os.path.abspath(out)), "fonts")
