@@ -43,6 +43,15 @@ legal gekauften PC-Version. Das Prinzip ist dasselbe wie beim
 
 Fehlen die Daten, zeigt das Spiel beim Start den Hinweis „Game data not found“.
 
+### Probleme mit dem Extraktor
+
+- **`Permission denied` mit einem Pfad in `...\pip\cache\...`**: Die aktuelle Version nutzt
+  in `Extract.bat` den pip-Cache nicht mehr. Lade die neue `DSW-Vita-Extractor.zip` und entpacke
+  sie in einen eigenen Ordner, z. B. `C:\DSW-Extractor`, nicht nach `Programme`.
+  Bleibt der Fehler, lösch den Ordner `%LOCALAPPDATA%\pip\cache` und starte `Extract.bat` neu.
+  Manchmal sperrt ein Virenscanner die Datei; dann hilft ein zweiter Versuch.
+- **Fehler bei `.venv`**: Lösch den Ordner `.venv` neben `Extract.bat` und starte das Skript neu.
+
 ## Steuerung
 
 | Taste | Funktion |

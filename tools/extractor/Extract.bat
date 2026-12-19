@@ -19,7 +19,7 @@ if not exist .venv (
   %PY% -m venv .venv || goto :fail
 )
 call .venv\Scripts\activate.bat
-python -m pip install --disable-pip-version-check -q -r requirements.txt || goto :fail
+python -m pip install --disable-pip-version-check --no-cache-dir -q -r requirements.txt || goto :fail
 
 if "%~1"=="" (
   python dsw_extract.py --out out
