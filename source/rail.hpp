@@ -56,7 +56,30 @@ private:
         const Clip *clip = nullptr;
         float t = 0, age = 0;
         size_t next_event = 0;
+        float goaway = -1;  // >= 0: a miniboss leaving the screen
         std::vector<UnitRt> units;
+    };
+    // A power-up box or an ejected helper, both picked up by touching them.
+    struct Item {
+        const GameData::Assistant *as = nullptr;
+        std::string sprite;
+        float x = 0, y = 0, vx = 0, vy = 0, w = 0.8f, h = 0.8f, cw = 1, ch = 1.38f;
+        float age = 0;
+        bool ejected = false;
+    };
+    struct Helper {
+        const GameData::Assistant *as = nullptr;
+        std::string sprite;
+        float x = 0, y = 0;    // local to the camera
+        float fx = 0, fy = 0;  // where it flew in from
+        float slide = 0;       // seconds since pickup
+        float cd = 0;
+        int target = -1;       // enemy index of the laser's target
+        float retarget = 0;
+    };
+    struct HelperShot {
+        const GameData::Assistant *as;
+        float x, y, vx, vy, rot;
     };
     struct Volley {
         int enemy, attack, left;
@@ -125,6 +148,17 @@ private:
     std::vector<PartRt> groups_, pieces_;
     std::set<std::string> hidden_paths_;
     int boss_enemy_ = -1;
+    std::vector<Item> items_;
+    std::vector<int> powerup_state_;  // 0 waiting, 1 released
+    Helper helpers_[2];
+    int socket_ = 0;
+    float pickup_lock_ = 0;
+    std::vector<HelperShot> helper_shots_;
+    std::string pickup_text_;
+    unsigned pickup_color_ = 0xFFFFFFFF;
+    float pickup_timer_ = 0;
+    std::vector<int> spawn_point_;  // chosen point per MinibossSpawnPoints group, -1 used
+    std::vector<bool> away_done_;
     unsigned rng_ = 0x2545F491u;
 
     std::map<std::string, int> sounds_;
@@ -159,6 +193,13 @@ private:
     bool unit_local(const EnemyRt &e, const UnitRt &u, float &x, float &y) const;
     void hurt_player();
     void use_special();
+    void update_items(float dt);
+    void update_helpers(float dt, bool shooting);
+    void update_helper_shots(float dt);
+    void add_helper(const GameData::Assistant *as, const std::string &sprite);
+    void eject_helper(Helper &h);
+    void spawn_minibosses();
+    bool hit_enemy(float x, float y, float hw, float hh, int damage);
 
     bool group_open(const GroupDef &g) const;   // its own collider is active
     bool piece_open(const GroupDef &g, const PieceDef &p) const;
@@ -176,6 +217,7 @@ private:
     void draw_reticles();
     void draw_enemies();
     void draw_player();
+    void draw_items();
     void draw_hud();
     void draw_overlay();
 };

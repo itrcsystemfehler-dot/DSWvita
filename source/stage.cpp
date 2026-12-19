@@ -1,6 +1,7 @@
 #include "stage.hpp"
 
 #include <algorithm>
+#include <set>
 #include <cmath>
 
 #include "common.hpp"
@@ -360,7 +361,29 @@ bool StageDef::load(const std::string &path, std::string &error) {
         d.w = f(p["size"][0], 0.8f);
         d.h = f(p["size"][1], 0.8f);
         d.trigger = box_of(p["trigger"]);
+        d.col_w = f(p["collider"]["size"][0], 1.0f);
+        d.col_h = f(p["collider"]["size"][1], 1.38f);
+        d.phase = p["phase"].str() == "boss" ? 1 : 0;
+        // Items without a trigger belong to DLC enemy groups that are not placed.
+        if (!d.trigger.valid) continue;
+        if (main_game && d.type.find("DLC") != std::string::npos) continue;
         powerups.push_back(d);
+    }
+    // Only the spawn groups that sit in the level (not the templates under Refs).
+    std::set<std::string> live;
+    for (const Json &m : j["triggers_misc"].items()) {
+        const std::string &n = m["name"].str();
+        live.insert(n);
+        if (n.find("DeactiveEnemyMiniboss") != std::string::npos) {
+            Box b = box_of(m["collider"]);
+            if (b.valid) miniboss_away.push_back(b);
+        }
+    }
+    for (const Json &m : j["miniboss_spawn_points"].items()) {
+        if (!live.count(m["name"].str())) continue;
+        MinibossSpawnDef sp;
+        for (const Json &pt : m["points"].items()) sp.points.push_back({f(pt[0]), f(pt[1])});
+        if (!sp.points.empty()) miniboss_spawns.push_back(sp);
     }
     for (const Json &m : j["music"].items()) {
         if (m["when"].str() == "boss") boss_music = m["key"].str();
@@ -431,6 +454,46 @@ bool GameData::load(const std::string &dir, std::string &error) {
     if (difficulty.empty()) {
         difficulty = {{"Easy", "", 10, 0.5f}, {"Medium", "", 4, 1.0f}, {"Hard", "", 2, 2.0f}};
     }
+    // DamageManager values (from the scene; the bullets look them up by name).
+    static const std::map<std::string, int> kDamage = {
+        {"Missile", 10000}, {"Laser", 2000}, {"MachineGun", 200}, {"SaberRay", 1000}};
+    for (const Json &a : g["PlayerAssistent"]["arrAssistents"].items()) {
+        Assistant x;
+        x.name = a["achievName"].str();
+        if (x.name.empty()) continue;
+        std::string txt = a["pickupTxt"].str(x.name);
+        for (size_t p; (p = txt.find("\\n")) != std::string::npos;) txt.replace(p, 2, " ");
+        for (size_t p; (p = txt.find('\n')) != std::string::npos;) txt[p] = ' ';
+        x.text = txt;
+        x.text_color = json_color(a["pickupTxtColor"]);
+        x.voice = a["audioEffectOnPickUp"].str();
+        x.shoot_sound = a["audioEffectOnShoot"].str();
+        x.fire_rate = f(a["fireRate"], 0);
+        auto dm = kDamage.find(x.name);
+        if (dm != kDamage.end()) x.damage = dm->second;
+        std::string prefab = a["assistentBulletPrefab"]["asset"].str();
+        const Json &pb = g["player_bullet_prefabs"][prefab];
+        if (!prefab.empty() && pb.is_object()) {
+            x.bullet_speed = f(pb["fields"]["bulletspeed"], x.bullet_speed);
+            x.hits_cloth = pb["fields"]["collideOnGirlCloth"].integer(0) != 0;
+            x.col_w = f(pb["collider"]["size"][0], x.col_w);
+            x.col_h = f(pb["collider"]["size"][1], x.col_h);
+            const Json *pick = nullptr;
+            for (const Json &d : pb["draw"].items()) {
+                if (d["sprite"].str().empty() || d["name"].str().find("Trail") != std::string::npos) continue;
+                const std::string &n = d["name"].str();
+                if (!pick || (n.size() >= 8 && n.compare(n.size() - 8, 8, "_Default") == 0)) pick = &d;
+            }
+            if (pick) {
+                x.bullet_sprite = (*pick)["sprite"].str();
+                x.bullet_w = f((*pick)["size"][0], x.bullet_w);
+                x.bullet_h = f((*pick)["size"][1], x.bullet_h);
+                x.bullet_rot = f((*pick)["rot"], 0);
+                x.bullet_color = json_color((*pick)["color"]);
+            }
+        }
+        assistants.push_back(x);
+    }
     for (const auto &kv : g["sounds"]["effects"].members()) sound_clips[kv.first] = kv.second["clip"].str();
     for (const auto &kv : g["sounds"]["tracks"].members()) music_clips[kv.first] = kv.second["clip"].str();
 
@@ -448,6 +511,17 @@ bool GameData::load(const std::string &dir, std::string &error) {
     log_printf("game data: %u clips, %u sounds, %u difficulties", static_cast<unsigned>(clips.size()),
                static_cast<unsigned>(sound_clips.size()), static_cast<unsigned>(difficulty.size()));
     return true;
+}
+
+const GameData::Assistant *GameData::assistant(const std::string &type) const {
+    std::string t = type;
+    std::transform(t.begin(), t.end(), t.begin(), ::tolower);
+    for (const Assistant &a : assistants) {
+        std::string n = a.name;
+        std::transform(n.begin(), n.end(), n.begin(), ::tolower);
+        if (!n.empty() && t.find(n) != std::string::npos) return &a;
+    }
+    return nullptr;
 }
 
 const Clip *GameData::clip(const std::string &name) const {

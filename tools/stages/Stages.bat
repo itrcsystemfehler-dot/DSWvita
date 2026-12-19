@@ -40,7 +40,7 @@ set VPY=.venv-stages\Scripts\python.exe
 echo Converting stage data ...
 %VPY% dsw_stages.py --export "%EXPORT%" --out "out\ux0\data\DeepSpaceWaifu\stages" || goto :fail
 echo Converting images and sounds ...
-%VPY% dsw_ripper_assets.py --export "%EXPORT%" --out "out\ux0\data\DeepSpaceWaifu" || goto :fail
+%VPY% dsw_ripper_assets.py --export "%EXPORT%" --out "out\ux0\data\DeepSpaceWaifu" --sprites "out\ux0\data\DeepSpaceWaifu\stages\sprites.json" || goto :fail
 echo.
 echo Done. Copy out\ux0 to ux0: on your Vita (it replaces the data of the old extractor).
 pause
