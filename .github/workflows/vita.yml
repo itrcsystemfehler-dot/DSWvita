@@ -1,9 +1,9 @@
-
 name: Deep Space Waifu Vita CI
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -18,7 +18,6 @@ jobs:
   build:
     name: Build PS Vita VPK
     runs-on: ubuntu-24.04
-
     container:
       image: vitasdk/vitasdk:2026.08
 
@@ -26,22 +25,77 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install VitaSDK libraries
-        run: vdpm install libvita2d
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
-      - name: Configure project
-        run: >
-          cmake -S . -B build
-          -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake"
-          -DCMAKE_BUILD_TYPE=Release
-
-      - name: Compile project
+      - name: Compile
         run: cmake --build build --parallel 2
 
       - name: Upload VPK
         uses: actions/upload-artifact@v4
         with:
-          name: DeepSpaceWaifu-Vita
+          name: DeepSpaceWaifu-Vita-vpk
           path: build/DeepSpaceWaifu-Vita.vpk
           if-no-files-found: error
-          retention-days: 14
+
+  extractor:
+    name: Test and package extractor
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r tools/extractor/requirements.txt
+
+      - name: Smoke test with generated demo data
+        run: |
+          python tools/make_demo_data.py --out demo
+          test -f demo/ux0/data/DeepSpaceWaifu/manifest.json
+          test -f demo/ux0/data/DeepSpaceWaifu/levels.json
+
+      - name: Package extractor
+        run: |
+          mkdir -p dist/DSW-Vita-Extractor
+          cp tools/extractor/dsw_extract.py tools/extractor/requirements.txt \
+             tools/extractor/Extract.bat tools/extractor/extract.sh dist/DSW-Vita-Extractor/
+          cp README.md docs/levels.md dist/DSW-Vita-Extractor/
+          cd dist && zip -r DSW-Vita-Extractor.zip DSW-Vita-Extractor
+          cd .. && (cd demo && zip -r ../dist/DSW-Vita-DemoData.zip ux0)
+
+      - name: Upload extractor
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSW-Vita-Extractor
+          path: |
+            dist/DSW-Vita-Extractor.zip
+            dist/DSW-Vita-DemoData.zip
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, extractor]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Deep Space Waifu Vita ${GITHUB_REF_NAME}" \
+            --notes "VPK and extractor. Game files are NOT included: run the extractor on your own copy and copy ux0/data/DeepSpaceWaifu to the Vita. See README." \
+            artifacts/DeepSpaceWaifu-Vita.vpk \
+            artifacts/DSW-Vita-Extractor.zip \
+            artifacts/DSW-Vita-DemoData.zip

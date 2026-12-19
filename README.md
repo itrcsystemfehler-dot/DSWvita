@@ -1,0 +1,120 @@
+# Deep Space Waifu – PS Vita Port
+
+Inoffizieller PS-Vita-Port von *Deep Space Waifu*. Die Spieldaten kommen aus deiner eigenen,
+legal gekauften PC-Version. Das Prinzip ist dasselbe wie beim
+[Stardew Valley Enhanced Vita Port](https://github.com/rikujoukoro/stardew-valley-enhanced-vita):
+
+- Die **VPK** von GitHub (Releases bzw. Actions) enthält nur die Vita-Engine,
+  **keine** Inhalte des Spiels.
+- Der **Extraktor** liest auf deinem PC deine Spielkopie und schreibt Grafik, Sound und Musik
+  in einen Ordner, den du nach `ux0:data/DeepSpaceWaifu/` auf die Vita kopierst.
+- In diesem Repository, in der VPK und in den Releases liegen nie Dateien des Spiels.
+
+> **Unterschied zu Stardew:** Stardew Valley ist ein .NET/XNA-Spiel. Darum kann der
+> Stardew-Port die Spiel-DLLs mit Mono auf der Vita ausführen. Deep Space Waifu ist ein
+> **Unity**-Spiel, und für Homebrew gibt es keinen Unity-Player auf der Vita. Dieser Port
+> nutzt deshalb eine eigene, native Engine (C++/vita2d). Sie baut das Gameplay nach und
+> verwendet die extrahierten Original-Assets. Zusatz-Plugins wie kubridge oder
+> libshacccg sind daher **nicht** nötig.
+
+## Was du brauchst
+
+- PS Vita oder PS TV mit HENkaku/Ensō und VitaShell
+- Deep Space Waifu für PC, **Windows-Version** (Steam oder anderer Shop)
+- PC mit Windows, Linux oder macOS und [Python 3.10+](https://www.python.org/downloads/)
+  (unter Windows beim Setup „Add python.exe to PATH“ anhaken)
+
+## Installation
+
+1. **Downloads** aus den [Releases](../../releases) (oder aus dem letzten Lauf unter *Actions*):
+   - `DeepSpaceWaifu-Vita.vpk`
+   - `DSW-Vita-Extractor.zip`
+2. **Extrahieren** (am PC):
+   - Windows: ZIP entpacken und `Extract.bat` doppelklicken. Steam-Ordner werden automatisch
+     durchsucht. Liegt das Spiel woanders, zieh den Spielordner auf `Extract.bat`.
+   - Linux/macOS: `./extract.sh "/pfad/zu/Deep Space Waifu"`
+   - Ergebnis: `out/ux0/data/DeepSpaceWaifu/` mit `manifest.json`, `levels.json`,
+     `assets.txt`, `gfx/`, `sfx/`, `music/`.
+3. **Auf die Vita kopieren** (USB oder FTP mit VitaShell): den Inhalt von `out/ux0` nach `ux0:`.
+   Der Ordner `data` wird dabei mit dem vorhandenen zusammengeführt. Danach gibt es
+   `ux0:data/DeepSpaceWaifu/manifest.json`.
+4. **VPK installieren**: `DeepSpaceWaifu-Vita.vpk` nach `ux0:` kopieren, in VitaShell öffnen,
+   installieren und die .vpk danach löschen.
+
+Fehlen die Daten, zeigt das Spiel beim Start den Hinweis „Game data not found“.
+
+## Steuerung
+
+| Taste | Funktion |
+| --- | --- |
+| Linker Stick / Steuerkreuz | Fadenkreuz bewegen (rechter Stick: fein) |
+| L halten | präzises, langsames Zielen |
+| ✕ / R / □ halten | schießen |
+| Touchscreen | dorthin zielen und schießen |
+| START | Pause |
+| ○ | zurück im Menü |
+
+Gameplay: Schieß die Panzerungs-Ebenen der Figur ab, hol die Drohnen vom Himmel und
+zerstöre deren Geschosse, bevor sich der rote Ring schließt. Abgeschlossene Stages
+erscheinen in der Galerie.
+
+## Levels anpassen
+
+Der Extraktor rät anhand von Dateinamen und Bildgrößen, welche Bilder Hintergründe,
+Figuren, Ebenen und Gegner sind. Das Ergebnis steht in `levels.json` und lässt sich mit
+einem Texteditor anpassen. Die Anleitung steht in [docs/levels.md](docs/levels.md).
+Erneutes Extrahieren überschreibt deine `levels.json` nicht (außer mit `--regen-levels`).
+
+## Ohne Spiel testen
+
+`DSW-Vita-DemoData.zip` aus dem Release (oder `python3 tools/make_demo_data.py`) enthält
+selbst erzeugte Platzhalter-Grafiken und Töne. Damit lässt sich die VPK auf der Vita testen,
+bevor du extrahierst.
+
+## Selbst bauen
+
+Die VPK baut GitHub Actions automatisch bei jedem Push
+(`.github/workflows/vita.yml`, Docker-Image `vitasdk/vitasdk`). Ein Tag `v*` (z. B. `v0.1.0`)
+erzeugt ein Release mit VPK, Extraktor und Demo-Daten.
+
+Lokal mit Docker:
+
+```bash
+docker run --rm -v "$PWD":/src -w /src vitasdk/vitasdk:2026.08 sh -c 'cmake -S . -B build && cmake --build build'
+```
+
+oder mit installiertem VitaSDK:
+
+```bash
+cmake -S . -B build && cmake --build build
+```
+
+## Aufbau
+
+```
+source/            Vita-Engine (C++17, vita2d, libvorbis, sceAudioOut)
+  main.cpp         Menüs, Speicherstand, Hauptschleife
+  game.cpp         Gameplay (Zielen, Ebenen, Drohnen, Geschosse)
+  assets.cpp       lädt PNGs laut manifest.json aus ux0:data/DeepSpaceWaifu/
+  audio.cpp        Mixer: gestreamte Ogg-Musik + Soundeffekte
+  config.cpp       liest levels.json
+tools/extractor/   PC-Extraktor (Python, UnityPy) + Extract.bat / extract.sh
+tools/make_demo_data.py   Platzhalter-Daten zum Testen
+tools/make_livearea.py    erzeugt die LiveArea-Grafiken in sce_sys/
+docs/levels.md     Format von levels.json
+```
+
+## Dateien auf der Vita
+
+| Pfad | Inhalt |
+| --- | --- |
+| `ux0:data/DeepSpaceWaifu/manifest.json` | vom Extraktor, Liste aller Assets |
+| `ux0:data/DeepSpaceWaifu/levels.json` | Zuordnung Assets → Gameplay (editierbar) |
+| `ux0:data/DeepSpaceWaifu/save.json` | Spielstand und Lautstärke |
+| `ux0:data/DeepSpaceWaifu/vita-log.txt` | Log für die Fehlersuche |
+
+## Rechtliches
+
+Inoffizielles Fanprojekt, nicht verbunden mit den Rechteinhabern von Deep Space Waifu.
+Spieldaten werden weder hier noch in Releases verteilt. Du brauchst eine eigene,
+legal erworbene Kopie. Teile deinen extrahierten `out`-Ordner nicht.

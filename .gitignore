@@ -136,3 +136,10 @@ crashlytics-build.properties
 
 # Auto-generated cache in Assets folder
 /[Aa]ssets/[Ss]ceneDependencyCache*
+
+# Deep Space Waifu Vita
+/build*/
+out/
+.venv/
+__pycache__/
+*.vpk
