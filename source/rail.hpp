@@ -1,0 +1,181 @@
+// A stage of the original game: a vertical rail shooter. The camera flies
+// along fixed waypoints over the giant stage character, the player's ship
+// shoots enemies (which fly relative to the camera) and the clothes of the
+// character, then fights the boss. Afterwards the stage can be looked at
+// freely ("photo mode").
+#pragma once
+
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "assets.hpp"
+#include "input.hpp"
+#include "stage.hpp"
+
+class RailGame {
+public:
+    enum Result { Running, Cleared, Failed, Quit };
+
+    RailGame(Assets &assets, const GameData &data);
+
+    // gallery: skip the shooting, start in photo mode without clothes.
+    void start(const StageDef *stage, int difficulty, bool gallery = false);
+    Result update(float dt, const Input &in);
+    void draw();
+
+    int score() const { return score_; }
+    int stars() const { return stars_; }
+    int cloth_percent() const;
+
+private:
+    enum Phase { Intro, Go, Level, Warning, Boss, BossDead, Results, Photo, GameOver };
+
+    struct Mover {
+        const std::vector<Waypoint> *path = nullptr;
+        size_t next = 0;
+        float wait = 0;
+        bool loop = false;
+        bool done = true;
+    };
+    struct UnitRt {
+        bool alive = true;
+        int hp = 0;
+        float x = 0, y = 0;  // relative to the holder
+        float flash = 0;
+        std::string sprite;
+    };
+    struct EnemyRt {
+        const RailEnemyDef *def = nullptr;
+        const EnemyTemplate *tmpl = nullptr;
+        int state = 0;  // 0 waiting for trigger, 1 delay, 2 active, 3 gone
+        float delay = 0;
+        bool follow = true;  // holder sits on the camera
+        size_t chain = 0;
+        const Clip *clip = nullptr;
+        float t = 0, age = 0;
+        size_t next_event = 0;
+        std::vector<UnitRt> units;
+    };
+    struct Volley {
+        int enemy, attack, left;
+        float timer;
+    };
+    struct Bullet {
+        float x, y, vx, vy, speed, min_speed;
+        bool red;
+        float age;
+    };
+    struct Shot {
+        float x, y;
+    };
+    struct Coin {
+        float x, y, vx, vy, age;
+    };
+    struct Spark {
+        float x, y, vx, vy, life, max_life;
+        unsigned color;
+        float size;
+    };
+    struct PartRt {
+        int hp = 0, max_hp = 1;
+        bool alive = true;
+        float flash = 0;
+    };
+
+    Assets &assets_;
+    const GameData &data_;
+    const StageDef *st_ = nullptr;
+    GameData::Difficulty diff_;
+    int diff_index_ = 1;
+
+    Phase phase_ = Intro;
+    float phase_time_ = 0;
+    float time_ = 0;
+    bool paused_ = false;
+    int pause_choice_ = 0;
+    bool gallery_ = false;
+
+    float cam_x_ = 0, cam_y_ = 0;
+    Mover mover_;
+
+    float px_ = 0, py_ = -2.5f;
+    float pvx_ = 0;
+    int lives_ = 3;
+    float dead_timer_ = 0;
+    float invuln_ = 0;
+    bool player_visible_ = false;
+    float fire_cd_ = 0;
+
+    int score_ = 0;
+    int stars_ = 0;
+    int total_enemy_score_ = 0;
+    float special_ = 0;
+    int charges_ = 0;
+    float flash_screen_ = 0;
+    float shake_ = 0;
+
+    std::vector<EnemyRt> enemies_;
+    std::vector<Volley> volleys_;
+    std::vector<Bullet> bullets_;
+    std::vector<Shot> shots_;
+    std::vector<Coin> coins_;
+    std::vector<Spark> sparks_;
+    std::vector<PartRt> groups_, pieces_;
+    std::set<std::string> hidden_paths_;
+    int boss_enemy_ = -1;
+    unsigned rng_ = 0x2545F491u;
+
+    std::map<std::string, int> sounds_;
+    std::map<std::string, std::string> tex_names_;  // lower-case -> manifest name
+
+    // helpers
+    float rnd();
+    int sound(const std::string &keyword);
+    void play(const std::string &keyword, float volume = 1.0f);
+    std::string music_path(const std::string &keyword);
+    const Texture *tex(const std::string &name);
+    void sprite(const std::string &name, float sx, float sy, float w, float h, float rot_deg, unsigned color,
+                bool flip = false);
+
+    void set_path(const std::vector<Waypoint> &path, bool loop);
+    void move_camera(float dt, float speed_mult);
+    void enter(Phase p);
+
+    void update_player(float dt, const Input &in);
+    void update_shots(float dt);
+    void update_enemies(float dt);
+    void update_bullets(float dt);
+    void update_coins(float dt);
+    void update_sparks(float dt);
+    void start_enemy(EnemyRt &e);
+    void play_clip(EnemyRt &e, const std::string &name);
+    void enemy_event(int index, const ClipEvent &ev);
+    void fire(int enemy, int attack);
+    void kill_unit(EnemyRt &e, UnitRt &u, bool give_coins);
+    void bullets_to_coins();
+    void explode(float x, float y, float size, unsigned color);
+    bool unit_local(const EnemyRt &e, const UnitRt &u, float &x, float &y) const;
+    void hurt_player();
+    void use_special();
+
+    bool group_open(const GroupDef &g) const;   // its own collider is active
+    bool piece_open(const GroupDef &g, const PieceDef &p) const;
+    bool deps_done(const GroupDef &g) const;
+    bool hit_clothes(float wx, float wy);
+    void finish_results();
+
+    float sx(float local_x) const;
+    float sy(float local_y) const;
+    float wx(float world_x) const { return sx(world_x - cam_x_); }
+    float wy(float world_y) const { return sy(world_y - cam_y_); }
+
+    void draw_background();
+    void draw_girl();
+    void draw_reticles();
+    void draw_enemies();
+    void draw_player();
+    void draw_hud();
+    void draw_overlay();
+};

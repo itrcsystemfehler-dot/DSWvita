@@ -81,7 +81,42 @@ selbst. Klappt es trotzdem nicht, zeigt der Fehlerbildschirm, was tatsächlich i
 `ux0:data/DeepSpaceWaifu/` liegt. Alle durchsuchten Pfade stehen in
 `ux0:data/DeepSpaceWaifu/vita-log.txt`.
 
-## Steuerung
+## Original-Stages (empfohlen)
+
+Mit den Stage-Daten spielt sich der Port wie das Original: ein vertikaler Rail-Shooter.
+Die Kamera fliegt auf den Wegpunkten des PC-Spiels über das Mädchen, Gegner, Boss,
+Kleidungsteile mit Trefferpunkten und Abhängigkeiten (z. B. erst die Schleife, dann das Shirt,
+die Unterwäsche erst im Bosskampf) stammen aus den Szenen des Spiels.
+
+Die Stage-Daten liest `dsw_stages.py` aus einem **AssetRipper-Export** des Spiels
+(Ordner `ExportedProject`). Sie enthalten nur Namen und Zahlen, keine Grafik und keinen Ton.
+
+1. Das Spiel mit [AssetRipper](https://github.com/AssetRipper/AssetRipper) als Unity-Projekt
+   exportieren.
+2. Den Ordner `ExportedProject` auf `Stages.bat` ziehen (liegt in `DSW-Vita-Extractor.zip`).
+   Oder: `python dsw_stages.py --export "…/ExportedProject" --out out/ux0/data/DeepSpaceWaifu/stages`
+3. `out/ux0` wie beim Extraktor nach `ux0:` kopieren. Danach gibt es
+   `ux0:data/DeepSpaceWaifu/stages/game.json`, `anims.json` und `stage_0.json` … `stage_19.json`.
+
+Die Grafiken und Sounds kommen weiterhin vom normalen Extraktor. Liegt `stages/` auf der
+Vita, nutzt die VPK automatisch die Original-Stages, sonst das alte Zielschießen mit `levels.json`.
+
+### Steuerung (Original-Stages)
+
+| Taste | Funktion |
+| --- | --- |
+| Linker Stick / Steuerkreuz | Schiff bewegen |
+| □ / ✕ / R halten | schießen |
+| △ / ○ / L | Spezialangriff (Bombe), sobald die Leiste voll war |
+| START | Intro überspringen, Pause |
+| L / R im Stage-Menü | Schwierigkeit (Mouse, Easy, Medium, Hard, Gentleman) |
+| Fotomodus | Stick: umsehen, ✕: Foto, ○: weiter |
+
+Schieß die markierten Kleidungsteile ab. Ein Kleidungsstück fällt, wenn erst seine Teile und
+dann es selbst zerstört sind. Münzen von Gegnern bringen Punkte und laden die Spezialleiste.
+Nach dem Boss gibt es Punkte, Sterne und den Fotomodus. Geschaffte Stages stehen in der Galerie.
+
+## Steuerung (levels.json)
 
 | Taste | Funktion |
 | --- | --- |
@@ -136,6 +171,9 @@ source/            Vita-Engine (C++17, vita2d, libvorbis, sceAudioOut)
   assets.cpp       lädt PNGs laut manifest.json aus ux0:data/DeepSpaceWaifu/
   audio.cpp        Mixer: gestreamte Ogg-Musik + Soundeffekte
   config.cpp       liest levels.json
+  stage.cpp        liest die Original-Stages (stages/*.json)
+  rail.cpp         Gameplay der Original-Stages (Rail-Shooter)
+tools/stages/      dsw_stages.py + Stages.bat: Stage-Daten aus einem AssetRipper-Export
 tools/extractor/   PC-Extraktor (Python, UnityPy) + Extract.bat / extract.sh
 tools/make_demo_data.py   Platzhalter-Daten zum Testen
 tools/make_livearea.py    erzeugt die LiveArea-Grafiken in sce_sys/
@@ -148,6 +186,7 @@ docs/levels.md     Format von levels.json
 | --- | --- |
 | `ux0:data/DeepSpaceWaifu/manifest.json` | vom Extraktor, Liste aller Assets |
 | `ux0:data/DeepSpaceWaifu/levels.json` | Zuordnung Assets → Gameplay (editierbar) |
+| `ux0:data/DeepSpaceWaifu/stages/` | Stage-Daten der Original-Stages (von `dsw_stages.py`) |
 | `ux0:data/DeepSpaceWaifu/save.json` | Spielstand und Lautstärke |
 | `ux0:data/DeepSpaceWaifu/vita-log.txt` | Log für die Fehlersuche |
 

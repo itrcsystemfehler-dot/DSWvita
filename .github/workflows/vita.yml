@@ -57,6 +57,8 @@ jobs:
           python tools/make_demo_data.py --out demo
           test -f demo/ux0/data/DeepSpaceWaifu/manifest.json
           test -f demo/ux0/data/DeepSpaceWaifu/levels.json
+          python -m py_compile tools/stages/dsw_stages.py
+          python tools/stages/dsw_stages.py --help > /dev/null
 
       - name: Package extractor
         run: |
@@ -64,6 +66,7 @@ jobs:
           cp tools/extractor/dsw_extract.py tools/extractor/requirements.txt \
              tools/extractor/Extract.bat tools/extractor/extract.sh dist/DSW-Vita-Extractor/
           cp README.md docs/levels.md dist/DSW-Vita-Extractor/
+          cp tools/stages/dsw_stages.py tools/stages/Stages.bat dist/DSW-Vita-Extractor/
           cd dist && zip -r DSW-Vita-Extractor.zip DSW-Vita-Extractor
           cd .. && (cd demo && zip -r ../dist/DSW-Vita-DemoData.zip ux0)
 
