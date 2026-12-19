@@ -112,8 +112,15 @@ struct RailEnemyDef {
 
 struct PowerUpDef {
     std::string type, sprite;
+    int phase = 0;  // 0 level, 1 boss
     float cx = 0, cy = 0, w = 0.8f, h = 0.8f;
+    float col_w = 1.0f, col_h = 1.38f;
     Box trigger;
+};
+
+// MinibossSpawnPoints: one random point of each group summons a miniboss.
+struct MinibossSpawnDef {
+    std::vector<std::pair<float, float>> points;
 };
 
 struct CurveKey {
@@ -162,6 +169,8 @@ struct StageDef {
     std::vector<EnemyTemplate> templates;
     std::vector<RailEnemyDef> enemies;
     std::vector<PowerUpDef> powerups;
+    std::vector<MinibossSpawnDef> miniboss_spawns;
+    std::vector<Box> miniboss_away;  // Trigger_DeactiveEnemyMiniboss
     std::string boss_music;
 
     bool load(const std::string &path, std::string &error);
@@ -190,6 +199,23 @@ struct GameData {
     std::map<std::string, std::string> sound_clips;  // SoundManager keyword -> clip name
     std::map<std::string, std::string> music_clips;  // MenuSound, GameSound0, BossSound ...
     std::map<std::string, Clip> clips;
+    // PlayerAssistent: helpers that fly beside the ship after a power-up.
+    struct Assistant {
+        std::string name;          // Missile, Laser, MachineGun, SaberRay
+        std::string text;          // pickup text
+        unsigned text_color = 0xFFFFFFFF;
+        std::string voice, shoot_sound;
+        float fire_rate = 0;
+        std::string bullet_sprite;
+        float bullet_w = 0.3f, bullet_h = 0.6f, bullet_rot = 0;
+        unsigned bullet_color = 0xFFFFFFFF;
+        float bullet_speed = 30;
+        float col_w = 0.3f, col_h = 0.4f;
+        int damage = 1000;  // DamageManager value of the bullet
+        bool hits_cloth = false;
+    };
+    std::vector<Assistant> assistants;
+    const Assistant *assistant(const std::string &type) const;  // matched by name, case-insensitive
 
     bool load(const std::string &dir, std::string &error);
     const Clip *clip(const std::string &name) const;

@@ -16,9 +16,11 @@ namespace {
 // 60 pixels per unit (a few pixels more are visible at the top and bottom).
 constexpr float PX = 60.0f;
 constexpr float DEG = 3.14159265f / 180.0f;
-constexpr float BULLET_SPEED = 33.0f / 1.11034f;  // bulletspeed of the pooled player shots
+constexpr float BULLET_SPEED = 33.0f / 1.11034f;  // see UNIT_SCALE  // bulletspeed of the pooled player shots
 constexpr int CLOTH_DAMAGE = 5;                   // DamageManager 1000 / 1000 * 5
-constexpr int ENEMY_DAMAGE = 1000;
+constexpr int ENEMY_DAMAGE = 1500;  // DamageManager value of "PlayerBullet"
+constexpr float UNIT_SCALE = 1.11034f;  // bulletspeed / UNIT_SCALE = canvas units per second
+constexpr float ITEM_GRAVITY = 0.05f * 9.81f / UNIT_SCALE;  // Rigidbody2D gravityScale 0.05
 constexpr float CAMERA_TRIGGER = 0.6f;  // half size of the camera's trigger box
 constexpr float PLAYER_RADIUS = 0.12f;
 constexpr float BULLET_RADIUS = 0.09f;
@@ -148,6 +150,17 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery) {
     volleys_.clear();
     hidden_paths_.clear();
     boss_enemy_ = -1;
+    items_.clear();
+    helper_shots_.clear();
+    for (Helper &h : helpers_) h = Helper();
+    socket_ = 0;
+    pickup_lock_ = 0;
+    pickup_timer_ = 0;
+    powerup_state_.assign(st_->powerups.size(), 0);
+    spawn_point_.clear();
+    for (const MinibossSpawnDef &sp : st_->miniboss_spawns)
+        spawn_point_.push_back(static_cast<int>(rnd() * sp.points.size()) % static_cast<int>(sp.points.size()));
+    away_done_.assign(st_->miniboss_away.size(), false);
 
     float hp_mult = diff_.name == "Hard" ? 0.5f : (diff_.name == "Gentleman" ? 2.0f : 1.0f);
     groups_.assign(st_->group_count, PartRt());
@@ -164,7 +177,7 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery) {
     enemies_.clear();
     total_enemy_score_ = 0;
     for (const RailEnemyDef &d : st_->enemies) {
-        if (d.phase == 2) continue;  // summoned by scripts, not placed in the stage
+        if (d.phase == 2) continue;  // summoned at the MinibossSpawnPoints (spawn_minibosses)
         EnemyRt e;
         e.def = &d;
         e.tmpl = &st_->templates[d.tmpl];
@@ -184,7 +197,8 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery) {
 
     // Preload the sounds that are played during the fight.
     for (const char *k : {"ClothDestroy", "SmallExplosion", "BigExplosion", "WarningBoss", "StarPickup",
-                          "SpecialUse", "NoSpecial", "PhotoSound", "GameOver", "OnPlayerDeath"})
+                          "SpecialUse", "NoSpecial", "PhotoSound", "GameOver", "OnPlayerDeath", "GetPowerUp",
+                          "ShootMissile", "ShootLayser", "MissileExplosion"})
         sound(k);
 
     cam_x_ = st_->cam_x;
@@ -422,8 +436,14 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
 
     if (phase_ == Go || phase_ == Level || phase_ == Warning || phase_ == Boss || phase_ == BossDead) {
         if (phase_ != BossDead) update_player(dt, in);
+        bool shooting = phase_ != BossDead && phase_ != Go && player_visible_ && dead_timer_ <= 0 &&
+                        (in.down(SCE_CTRL_SQUARE) || in.down(SCE_CTRL_CROSS) || in.down(SCE_CTRL_RTRIGGER));
+        update_helpers(dt, shooting);
         update_shots(dt);
+        update_helper_shots(dt);
+        spawn_minibosses();
         update_enemies(dt);
+        update_items(dt);
         update_bullets(dt);
         update_coins(dt);
     }
@@ -630,8 +650,12 @@ void RailGame::update_enemies(float dt) {
         if (e.state != 2) continue;
         e.age += dt;
         for (UnitRt &u : e.units) u.flash = std::max(0.0f, u.flash - dt);
-
-        if (e.clip) {
+        if (e.goaway >= 0) {
+            // "GoAway": the miniboss leaves upwards and is switched off after 10 s.
+            e.goaway += dt;
+            for (UnitRt &u : e.units) u.y += std::min(8.0f, 1.0f + e.goaway * 3) * dt;
+            if (e.goaway > 10) e.state = 3;
+        } else if (e.clip) {
             e.t += dt;
             while (e.next_event < e.clip->events.size() && e.clip->events[e.next_event].t <= e.t) {
                 const ClipEvent ev = e.clip->events[e.next_event++];
@@ -824,6 +848,9 @@ void RailGame::update_bullets(float dt) {
 }
 
 void RailGame::hurt_player() {
+    // PlayerAssistent: every helper is thrown off and can be caught again.
+    for (Helper &h : helpers_)
+        if (h.as) eject_helper(h);
     lives_--;
     player_visible_ = false;
     dead_timer_ = 2.0f;
@@ -893,6 +920,256 @@ void RailGame::update_sparks(float dt) {
     }
     for (auto &g : groups_) g.flash = std::max(0.0f, g.flash - dt);
     for (auto &p : pieces_) p.flash = std::max(0.0f, p.flash - dt);
+}
+
+// ------------------------------------------------------ power-ups / helpers
+
+void RailGame::update_items(float dt) {
+    // EnemiesTriggerToStart with a boxItem: the box appears at a random x
+    // at the camera's height and sinks slowly (Rigidbody2D, gravityScale 0.05).
+    int want = phase_ == Boss ? 1 : (phase_ == Level ? 0 : -1);
+    for (size_t i = 0; i < st_->powerups.size(); i++) {
+        const PowerUpDef &d = st_->powerups[i];
+        if (powerup_state_[i] != 0 || d.phase != want) continue;
+        if (!d.trigger.contains(cam_x_, cam_y_, CAMERA_TRIGGER)) continue;
+        powerup_state_[i] = 1;
+        const GameData::Assistant *as = data_.assistant(d.type);
+        if (!as) {
+            log_printf("power-up %s: no helper of that type", d.type.c_str());
+            continue;
+        }
+        Item it;
+        it.as = as;
+        it.sprite = d.sprite;
+        it.x = -7 + rnd() * 11.5f;
+        it.y = 0;
+        it.w = d.w;
+        it.h = d.h;
+        it.cw = d.col_w;
+        it.ch = d.col_h;
+        items_.push_back(it);
+    }
+    pickup_lock_ = std::max(0.0f, pickup_lock_ - dt);
+    pickup_timer_ = std::max(0.0f, pickup_timer_ - dt);
+    bool can_take = player_visible_ && dead_timer_ <= 0 && phase_ != BossDead;
+    for (size_t i = 0; i < items_.size();) {
+        Item &it = items_[i];
+        it.age += dt;
+        it.vy -= ITEM_GRAVITY * dt;
+        it.x += it.vx * dt;
+        it.y += it.vy * dt;
+        bool gone = it.y < -6 || std::fabs(it.x) > 10 || it.y > 7;
+        bool full = helpers_[0].as && helpers_[1].as;
+        if (!gone && can_take && !(full && pickup_lock_ > 0) && (!it.ejected || it.age > 0.6f) &&
+            std::fabs(px_ - it.x) * 2 < it.cw + 0.3f && std::fabs(py_ - it.y) * 2 < it.ch + 0.3f) {
+            add_helper(it.as, it.sprite);
+            gone = true;
+        }
+        if (gone) {
+            items_[i] = items_.back();
+            items_.pop_back();
+        } else {
+            i++;
+        }
+    }
+}
+
+void RailGame::add_helper(const GameData::Assistant *as, const std::string &sprite) {
+    bool full = helpers_[0].as && helpers_[1].as;
+    Helper &h = helpers_[socket_];
+    if (h.as) eject_helper(h);
+    socket_ = (socket_ + 1) % 2;
+    h = Helper();
+    h.as = as;
+    h.sprite = sprite;
+    h.fx = h.x = px_;
+    h.fy = h.y = py_;
+    if (full) pickup_lock_ = 1.1f;
+    pickup_text_ = as->text;
+    pickup_color_ = as->text_color;
+    pickup_timer_ = 1.6f;
+    play("GetPowerUp");
+    if (!as->voice.empty()) play(as->voice);
+    for (int n = 0; n < 16; n++) explode(px_, py_, 1.0f, RGBA8(120, 220, 255, 255));
+}
+
+void RailGame::eject_helper(Helper &h) {
+    Item it;
+    it.as = h.as;
+    it.sprite = h.sprite;
+    it.x = h.x;
+    it.y = h.y;
+    it.vx = (h.x >= px_ ? 1.0f : -1.0f) * (1.5f + rnd());
+    it.vy = 1.0f + rnd();
+    it.ejected = true;
+    items_.push_back(it);
+    h = Helper();
+}
+
+void RailGame::update_helpers(float dt, bool shooting) {
+    for (int k = 0; k < 2; k++) {
+        Helper &h = helpers_[k];
+        if (!h.as) continue;
+        // socket 0 sits right of the ship, socket 1 left; a new helper glides
+        // in over 2 s (20 lerp steps of 0.1 s with a growing factor).
+        float tx = px_ + (k == 0 ? 1.0f : -1.0f), ty = py_;
+        h.slide += dt;
+        if (h.slide < 2.0f) {
+            float a = std::min(1.0f, h.slide * h.slide / 4.0f + h.slide * 0.25f);
+            h.x = h.fx + (tx - h.fx) * a;
+            h.y = h.fy + (ty - h.fy) * a;
+        } else {
+            h.x = tx;
+            h.y = ty;
+        }
+        h.cd -= dt;
+        h.retarget -= dt;
+        if (h.as->fire_rate <= 0 || !shooting || h.cd > 0) continue;
+        const GameData::Assistant &a = *h.as;
+        float ang = 90 * DEG;
+        if (a.name == "Laser") {
+            // The laser picks a random enemy on screen and keeps it while it lives.
+            auto valid = [&](int idx) {
+                if (idx < 0 || idx >= static_cast<int>(enemies_.size()) || enemies_[idx].state != 2) return false;
+                for (const UnitRt &u : enemies_[idx].units)
+                    if (u.alive) return true;
+                return false;
+            };
+            if (!valid(h.target)) {
+                h.target = -1;
+                if (h.retarget > 0) continue;
+                std::vector<int> list;
+                for (size_t i = 0; i < enemies_.size(); i++) {
+                    if (!valid(static_cast<int>(i))) continue;
+                    for (const UnitRt &u : enemies_[i].units) {
+                        float ux, uy;
+                        unit_local(enemies_[i], u, ux, uy);
+                        if (u.alive && std::fabs(ux) < 8.5f && std::fabs(uy) < 5) {
+                            list.push_back(static_cast<int>(i));
+                            break;
+                        }
+                    }
+                }
+                if (list.empty()) {
+                    h.retarget = 0.2f;
+                    continue;
+                }
+                h.target = list[static_cast<int>(rnd() * list.size()) % list.size()];
+            }
+            const EnemyRt &e = enemies_[h.target];
+            for (size_t u = 0; u < e.units.size(); u++) {
+                if (!e.units[u].alive) continue;
+                float ux, uy;
+                unit_local(e, e.units[u], ux, uy);
+                const UnitDef &d = e.tmpl->units[u];
+                ang = std::atan2(uy + d.col.cy - h.y, ux + d.col.cx - h.x);
+                break;
+            }
+        }
+        h.cd = a.fire_rate;
+        float sp = a.bullet_speed / UNIT_SCALE;
+        helper_shots_.push_back({h.as, h.x, h.y, std::cos(ang) * sp, std::sin(ang) * sp, ang / DEG - 90});
+        if (!a.shoot_sound.empty()) play(a.shoot_sound, 0.6f);
+    }
+}
+
+bool RailGame::hit_enemy(float x, float y, float hw, float hh, int damage) {
+    for (size_t k = 0; k < enemies_.size(); k++) {
+        EnemyRt &e = enemies_[k];
+        if (e.state != 2) continue;
+        for (size_t u = 0; u < e.units.size(); u++) {
+            UnitRt &r = e.units[u];
+            if (!r.alive) continue;
+            float ux, uy;
+            unit_local(e, r, ux, uy);
+            const UnitDef &d = e.tmpl->units[u];
+            if (std::fabs(ux + d.col.cx - x) * 2 > d.col.w + hw * 2 || std::fabs(uy + d.col.cy - y) * 2 > d.col.h + hh * 2)
+                continue;
+            r.hp -= damage;
+            r.flash = 0.08f;
+            if (r.hp <= 0) kill_unit(e, r, true);
+            return true;
+        }
+    }
+    return false;
+}
+
+void RailGame::update_helper_shots(float dt) {
+    for (size_t i = 0; i < helper_shots_.size();) {
+        HelperShot &s = helper_shots_[i];
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+        const GameData::Assistant &a = *s.as;
+        bool gone = std::fabs(s.x) > 10 || std::fabs(s.y) > 6.5f;
+        if (!gone && hit_enemy(s.x, s.y, a.col_w / 2, a.col_h / 2, a.damage)) {
+            gone = true;
+            if (a.name == "Missile") {
+                for (int n = 0; n < 30; n++) explode(s.x, s.y, 1.8f, RGBA8(255, 200, 90, 255));
+                play("MissileExplosion", 0.8f);
+                shake_ = std::max(shake_, 0.2f);
+            }
+        }
+        if (!gone && a.hits_cloth && hit_clothes(s.x + cam_x_, s.y + cam_y_)) gone = true;
+        if (gone) {
+            helper_shots_[i] = helper_shots_.back();
+            helper_shots_.pop_back();
+        } else {
+            i++;
+        }
+    }
+}
+
+void RailGame::spawn_minibosses() {
+    if (phase_ != Level) return;
+    // MiniBossActive: one random point of each group summons a random miniboss.
+    for (size_t g = 0; g < spawn_point_.size(); g++) {
+        if (spawn_point_[g] < 0) continue;
+        const auto &pt = st_->miniboss_spawns[g].points[spawn_point_[g]];
+        Box b{pt.first, pt.second, 0.5f, 0.5f, true};
+        if (!b.contains(cam_x_, cam_y_, CAMERA_TRIGGER)) continue;
+        spawn_point_[g] = -1;
+        std::vector<const RailEnemyDef *> pool;
+        for (const RailEnemyDef &d : st_->enemies)
+            if (d.phase == 2 && d.miniboss) pool.push_back(&d);
+        if (pool.empty()) continue;
+        const RailEnemyDef *d = pool[static_cast<int>(rnd() * pool.size()) % pool.size()];
+        EnemyRt e;
+        e.def = d;
+        e.tmpl = &st_->templates[d->tmpl];
+        e.follow = true;
+        for (const UnitDef &u : e.tmpl->units) {
+            UnitRt r;
+            r.hp = u.hp;
+            r.x = u.ox;
+            r.y = u.oy;
+            r.sprite = u.sprite;
+            e.units.push_back(r);
+            total_enemy_score_ += u.score;
+        }
+        if (e.units.empty()) continue;
+        enemies_.push_back(e);
+        start_enemy(enemies_.back());
+        log_printf("miniboss %s summoned", d->name.c_str());
+    }
+    // EnemiesTriggerToEnd: the current miniboss flies off.
+    for (size_t k = 0; k < st_->miniboss_away.size(); k++) {
+        if (away_done_[k] || !st_->miniboss_away[k].contains(cam_x_, cam_y_, CAMERA_TRIGGER)) continue;
+        away_done_[k] = true;
+        for (EnemyRt &e : enemies_)
+            if (e.state == 2 && e.def->miniboss && e.def->phase != 1 && e.goaway < 0) e.goaway = 0;
+    }
+}
+
+void RailGame::draw_items() {
+    for (const Item &it : items_) {
+        float x = sx(it.x), y = sy(it.y);
+        // PowerUpColorClap: the box cycles its colour every 0.2 s.
+        bool alt = std::fmod(it.age, 0.4f) < 0.2f;
+        unsigned c = alt ? C_WHITE : it.as->text_color;
+        if (it.ejected) c = with_alpha(c, std::fmod(it.age, 0.2f) < 0.1f ? 0.35f : 0.7f);
+        sprite(it.sprite, x, y, it.w * PX, it.h * PX, 0, c);
+        if (!tex(it.sprite)) draw::frame(x - it.w * PX / 2, y - it.h * PX / 2, it.w * PX, it.h * PX, c, 2);
+    }
 }
 
 // -------------------------------------------------------------------- draw
@@ -1022,6 +1299,7 @@ void RailGame::draw_enemies() {
             }
         }
     }
+    draw_items();
     // coins
     for (const Coin &c : coins_) {
         float a = c.age > 5 ? 6 - c.age : 1;
@@ -1042,6 +1320,15 @@ void RailGame::draw_enemies() {
 }
 
 void RailGame::draw_player() {
+    for (const HelperShot &s : helper_shots_) {
+        const GameData::Assistant &a = *s.as;
+        float x = sx(s.x), y = sy(s.y);
+        if (tex(a.bullet_sprite)) {
+            sprite(a.bullet_sprite, x, y, a.bullet_w * PX, a.bullet_h * PX, a.bullet_rot + s.rot, a.bullet_color);
+        } else {
+            draw::rect(x - 3, y - 8, 6, 16, a.text_color);
+        }
+    }
     for (const Shot &s : shots_) {
         float x = sx(s.x), y = sy(s.y);
         const Texture *t = tex(data_.bullet_sprite);
@@ -1054,6 +1341,15 @@ void RailGame::draw_player() {
         } else {
             draw::rect(x - 2, y - 14, 4, 28, RGBA8(180, 240, 255, 255));
         }
+    }
+    for (const Helper &h : helpers_) {
+        if (!h.as) continue;
+        sprite(h.sprite, sx(h.x), sy(h.y), 0.7f * PX, 0.7f * PX, 0, C_WHITE);
+        if (!tex(h.sprite)) draw::frame(sx(h.x) - 14, sy(h.y) - 14, 28, 28, h.as->text_color, 2);
+    }
+    if (pickup_timer_ > 0 && !pickup_text_.empty()) {
+        float a = std::min(1.0f, pickup_timer_ / 0.4f);
+        draw::text(sx(px_), sy(py_ + 1.3f), with_alpha(pickup_color_, a), 1.1f, pickup_text_, 1);
     }
     if (!player_visible_ || dead_timer_ > 0) return;
     if (invuln_ > 0 && std::fmod(invuln_, 0.06f) < 0.03f) return;
