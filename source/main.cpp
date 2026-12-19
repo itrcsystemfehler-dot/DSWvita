@@ -22,8 +22,10 @@
 #include "game.hpp"
 #include "input.hpp"
 #include "json.hpp"
+#include "menu.hpp"
 #include "rail.hpp"
 #include "stage.hpp"
+#include "ui.hpp"
 
 // newlib heap for decoding. Textures themselves live in separate GPU memory
 // blocks allocated by vita2d, so this must not take all of the RAM.
@@ -127,6 +129,12 @@ private:
     bool playing_rail_ = false;
     Screen return_screen_ = Screen::Stages;
     std::string stage_error_;
+    // Menus of the original game (stages/menu.json), when converted.
+    Ui *ui_ = nullptr;
+    OriginalMenu *menu_ = nullptr;
+    void load_original_menu();
+    void update_original_menu(float dt);
+    int rail_list_index(int stage_index) const;
 
     Screen screen_ = Screen::Title;
     std::string error_;
@@ -212,6 +220,7 @@ void App::run() {
     if (load_data()) {
         game_ = new Game(assets_, cfg_, sfx_);
         if (rail_) rail_game_ = new RailGame(assets_, gdata_);
+        if (rail_) load_original_menu();
         audio::play_music(menu_music());
     } else {
         log_printf("data error: %s", error_.c_str());
@@ -237,12 +246,18 @@ void App::run() {
 
     audio::shutdown();
     draw::shutdown();
+    delete menu_;
+    delete ui_;
     delete game_;
     delete rail_game_;
     delete stage_;
 }
 
 void App::update(float dt) {
+    if (menu_ && (screen_ == Screen::Title || screen_ == Screen::Stages)) {
+        update_original_menu(dt);
+        return;
+    }
     switch (screen_) {
         case Screen::Error:
             if (in_.hit(SCE_CTRL_START) || in_.confirm() || in_.cancel()) quit_ = true;
@@ -268,6 +283,10 @@ void App::update(float dt) {
 }
 
 void App::draw() {
+    if (menu_ && (screen_ == Screen::Title || screen_ == Screen::Stages)) {
+        menu_->draw();
+        return;
+    }
     switch (screen_) {
         case Screen::Error: draw_error(); break;
         case Screen::Title: draw_title(); break;
@@ -436,6 +455,7 @@ void App::update_playing(float dt) {
         assets_.unload_level_textures();
         audio::play_music(menu_music());
         screen_ = return_screen_;
+        if (menu_ && screen_ == Screen::Stages && stage_) menu_->enter_girls(stage_->index);
         return;
     }
     Game::Result r = game_->update(dt, in_);
@@ -579,6 +599,74 @@ bool App::load_rail_data() {
     }
     log_printf("%u original stages found", static_cast<unsigned>(rail_stages_.size()));
     return !rail_stages_.empty();
+}
+
+int App::rail_list_index(int stage_index) const {
+    for (size_t i = 0; i < rail_stages_.size(); i++)
+        if (rail_stages_[i].index == stage_index) return static_cast<int>(i);
+    return -1;
+}
+
+void App::load_original_menu() {
+    std::string path = data_path("stages/menu.json");
+    if (!file_exists(path)) {
+        log_printf("no stages/menu.json: simple menus are used");
+        return;
+    }
+    ui_ = new Ui(assets_);
+    std::string err;
+    if (!ui_->load(path, err)) {
+        log_printf("menu: %s", err.c_str());
+        delete ui_;
+        ui_ = nullptr;
+        return;
+    }
+    MenuProgress p;
+    p.best = &save_.rail_best;
+    p.stars = &save_.rail_stars;
+    p.cloth = &save_.rail_cloth;
+    p.difficulty = &save_.difficulty;
+    p.music_volume = &save_.music_volume;
+    p.sound_volume = &save_.sound_volume;
+    p.save = [this]() { save_.save(); };
+    p.reset_save = [this]() {
+        std::fill(save_.rail_best.begin(), save_.rail_best.end(), 0);
+        std::fill(save_.rail_stars.begin(), save_.rail_stars.end(), 0);
+        std::fill(save_.rail_cloth.begin(), save_.rail_cloth.end(), 0);
+        std::fill(save_.rail_cleared.begin(), save_.rail_cleared.end(), false);
+        save_.save();
+        log_printf("save reset");
+    };
+    p.stage_exists = [this](int stage) { return rail_list_index(stage) >= 0; };
+    p.stage_preview = [this](int stage) -> std::string {
+        StageDef *st = rail_stage(rail_list_index(stage));
+        return st ? st->preview : std::string();
+    };
+    menu_ = new OriginalMenu(assets_, *ui_, gdata_, p);
+}
+
+void App::update_original_menu(float dt) {
+    OriginalMenu::Action a = menu_->update(dt, in_);
+    switch (a) {
+        case OriginalMenu::None: break;
+        case OriginalMenu::Quit: quit_ = true; break;
+        case OriginalMenu::Gallery:
+            gallery_index_ = 0;
+            screen_ = Screen::Gallery;
+            break;
+        case OriginalMenu::Play: {
+            int k = rail_list_index(menu_->chosen_stage());
+            StageDef *st = rail_stage(k);
+            if (!st) break;
+            stage_choice_ = k;
+            assets_.unload_level_textures();
+            rail_game_->start(st, menu_->chosen_difficulty(), false);
+            playing_rail_ = true;
+            return_screen_ = Screen::Stages;
+            screen_ = Screen::Playing;
+            break;
+        }
+    }
 }
 
 StageDef *App::rail_stage(int list_index) {

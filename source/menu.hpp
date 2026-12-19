@@ -1,0 +1,100 @@
+// The menus of the original game, drawn from its own layout (menu.json):
+// main menu, options, credits, the phone ("swipe") girl selection, the
+// girl's info page and the game mode (difficulty) choice.
+#pragma once
+
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "assets.hpp"
+#include "input.hpp"
+#include "stage.hpp"
+#include "ui.hpp"
+
+struct MenuProgress {
+    std::vector<int> *best = nullptr;   // per stage index
+    std::vector<int> *stars = nullptr;  // 0..5
+    std::vector<int> *cloth = nullptr;  // percent
+    int *difficulty = nullptr;
+    float *music_volume = nullptr, *sound_volume = nullptr;
+    std::function<void()> save;
+    std::function<void()> reset_save;
+    std::function<bool(int)> stage_exists;          // stage_N.json is there
+    std::function<std::string(int)> stage_preview;  // sprite for girls without a card image
+};
+
+class OriginalMenu {
+public:
+    enum Action { None, Play, Gallery, Quit };
+
+    OriginalMenu(Assets &assets, Ui &ui, const GameData &data, MenuProgress progress);
+
+    void enter_main();
+    // Back from a stage: the phone shows that girl again.
+    void enter_girls(int stage_index);
+
+    Action update(float dt, const Input &in);
+    void draw();
+
+    int chosen_stage() const { return chosen_stage_; }
+    int chosen_difficulty() const { return difficulty_; }
+
+private:
+    enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Info, GameMode };
+    struct Girl {
+        int stage = 0;
+        std::string name, card_name, logo, job, blood, tags, description;
+        int stars_needed = 0;
+        bool bonus = false, dlc = false;
+    };
+
+    Assets &assets_;
+    Ui &ui_;
+    const GameData &data_;
+    MenuProgress prog_;
+    std::vector<Girl> girls_;
+    std::map<std::string, int> sounds_;
+
+    Screen screen_ = Main;
+    float time_ = 0, screen_time_ = 0;
+    int main_choice_ = 0, quit_choice_ = 0, option_choice_ = 0, sound_choice_ = 0, reset_choice_ = 0;
+    int girl_ = 0;
+    int difficulty_ = 2;
+    int chosen_stage_ = -1;
+
+    // camera: canvas point in the screen centre
+    float view_y_ = 0, view_from_ = 0, view_to_ = 0, view_t_ = 1;
+    // card swipe: -1 left (nope), +1 right (go), 0 none
+    int swipe_ = 0;
+    float swipe_t_ = 0;
+    float info_fade_ = 0;
+    float nav_cool_ = 0;
+    float last_lx_ = 0, last_ly_ = 0;
+
+    UiNode *root_ = nullptr;
+    UiNode *n(const std::string &path);  // below MainMenu, logs a missing path once
+    std::map<std::string, bool> missing_;
+
+    void setup_nodes();
+    void show(const std::string &path, bool on);
+    void set_text(const std::string &path, const std::string &text);
+    void set_sprite(const std::string &path, const std::string &sprite);
+    void go(Screen s);
+    void pan_to(float y);
+
+    int total_stars() const;
+    bool unlocked(int girl) const;
+    int girls_unlocked() const;
+    int next_needed() const;
+    void fill_card(const std::string &card_path, int girl);
+    void fill_girl();
+
+    int sound(const std::string &keyword);
+    void play(const std::string &keyword, float volume = 1.0f);
+
+    // stick and D-pad with repeat: returns -1/0/+1
+    int axis_x(const Input &in);
+    int axis_y(const Input &in);
+};

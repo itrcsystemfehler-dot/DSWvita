@@ -35,12 +35,16 @@ add_executable(${PROJECT_NAME}
     source/game.cpp
     source/stage.cpp
     source/rail.cpp
+    source/ui.cpp
+    source/menu.cpp
 )
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE VITA_VERSION_STRING="${VITA_VERSION}")
 
 target_link_libraries(${PROJECT_NAME}
     vita2d
+    freetype
+    bz2
     vorbisfile
     vorbis
     ogg
