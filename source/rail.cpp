@@ -7,8 +7,10 @@
 #include <vita2d.h>
 
 #include "audio.hpp"
+#include "bikes.hpp"
 #include "common.hpp"
 #include "draw.hpp"
+#include "ui.hpp"
 
 namespace {
 
@@ -18,7 +20,9 @@ constexpr float PX = 60.0f;
 constexpr float DEG = 3.14159265f / 180.0f;
 constexpr float BULLET_SPEED = 33.0f / 1.11034f;  // see UNIT_SCALE  // bulletspeed of the pooled player shots
 constexpr int CLOTH_DAMAGE = 5;                   // DamageManager 1000 / 1000 * 5
-constexpr int ENEMY_DAMAGE = 1500;  // DamageManager value of "PlayerBullet"
+// DamageManager values of the bikes' shots: focus, spread, magnetic
+constexpr int kShotDamage[3] = {1500, 1000, 1200};
+constexpr int BALL_DAMAGE = 10000;
 constexpr float UNIT_SCALE = 1.11034f;  // bulletspeed / UNIT_SCALE = canvas units per second
 constexpr float ITEM_GRAVITY = 0.05f * 9.81f / UNIT_SCALE;  // Rigidbody2D gravityScale 0.05
 constexpr float CAMERA_TRIGGER = 0.6f;  // half size of the camera's trigger box
@@ -53,7 +57,24 @@ const char *kSpikeAI[] = {"Spike1_CircleLeft_AI", "Spike2_Left_AI", "Spike3_Down
 }  // namespace
 
 RailGame::RailGame(Assets &assets, const GameData &data) : assets_(assets), data_(data) {
+    std::string path = data_path("stages/hud.json"), error;
+    std::string probe;
+    if (read_file(path, probe)) {
+        hud_.reset(new Ui(assets_));
+        if (!hud_->load(path, error)) {
+            log_printf("hud.json: %s", error.c_str());
+            hud_.reset();
+        } else {
+            // only the ones that play by themselves; the code drives the rest
+            hud_->set_auto({"Topbar_Points", "Glitch", "SpecialOnGame"});
+            hud_root_ = hud_->find("HUD");
+            hud_skip_ = hud_->find("BtnSkipIntro");
+            log_printf("hud.json loaded");
+        }
+    }
 }
+
+RailGame::~RailGame() = default;
 
 float RailGame::rnd() {
     rng_ ^= rng_ << 13;
@@ -114,11 +135,33 @@ std::string RailGame::music_path(const std::string &keyword) {
 
 // ------------------------------------------------------------------- setup
 
-void RailGame::start(const StageDef *stage, int difficulty, bool gallery) {
+void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const Options &opts) {
     st_ = stage;
+    opts_ = opts;
+    opts_.bike = std::min(bikes::kCount - 1, std::max(0, opts_.bike));
+    opts_.special = std::min(bikes::kSpecials - 1, std::max(0, opts_.special));
+    slow_on_ = glitch_on_ = false;
+    glitch_lock_ = 0;
+    waifu_t_ = -1;
+    ready_t_ = 0;
+    balls_.clear();
     diff_index_ = std::max(0, std::min(difficulty, static_cast<int>(data_.difficulty.size()) - 1));
     diff_ = data_.difficulty[diff_index_];
     gallery_ = gallery;
+    if (diff_.name == "Gentleman") opts_.one_hand = false;
+    // the bike's sprites, when this data has them
+    const bikes::Bike &bk = bikes::get(opts_.bike);
+    auto pick = [&](const std::vector<const char *> &own, const std::vector<std::string> &fallback,
+                    std::vector<std::string> &out) {
+        out.clear();
+        for (const char *n : own)
+            if (tex(n)) out.push_back(n);
+        if (out.size() != own.size()) out = fallback;
+    };
+    pick(bk.idle, data_.ship_idle, ship_idle_);
+    pick(bk.left, data_.ship_left, ship_left_);
+    pick(bk.right, data_.ship_right, ship_right_);
+    shot_sprite_ = tex(bk.shot) ? std::string(bk.shot) : data_.bullet_sprite;
     paused_ = false;
     time_ = 0;
     score_ = 0;
@@ -190,8 +233,10 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery) {
     // Preload the sounds that are played during the fight.
     for (const char *k : {"ClothDestroy", "SmallExplosion", "BigExplosion", "WarningBoss", "StarPickup",
                           "SpecialUse", "NoSpecial", "PhotoSound", "GameOver", "OnPlayerDeath", "GetPowerUp",
-                          "ShootMissile", "ShootLayser", "MissileExplosion"})
+                          "ShootMissile", "ShootLayser", "MissileExplosion", "VoiceSpecialReady", "SpecialSlowUse",
+                          "FeedbackNoSpecial"})
         sound(k);
+    setup_hud();
 
     preload();
     cam_x_ = st_->cam_x;
@@ -240,6 +285,7 @@ void RailGame::preload() {
     for (const GameData::Assistant &a : data_.assistants) add(a.bullet_sprite);
     for (const auto *list : {&data_.ship_idle, &data_.ship_left, &data_.ship_right, &data_.ship_down, &data_.enemy_bullet_frames})
         for (const std::string &s : *list) add(s);
+    for (const char *s : {"ENERGY_BALL", "PW", "PA", "PI", "PF", "PU", "FRONT", "STAR_BAR", "STAR_BAR_EMPTY"}) add(s);
     for (const std::string &s : {data_.bullet_sprite, data_.enemy_bullet_sprite, data_.coin_sprite, data_.reticle_sprite,
                                  data_.star_empty, data_.star_full, data_.special_bar, diff_.icon})
         add(s);
@@ -390,7 +436,7 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
         if (in.confirm()) {
             paused_ = false;
             if (pause_choice_ == 1) {
-                start(st_, diff_index_, gallery_);
+                start(st_, diff_index_, gallery_, opts_);
                 return Running;
             }
             if (pause_choice_ == 2) return Quit;
@@ -403,16 +449,22 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
         return Running;
     }
 
+    if (hud_) {
+        if (hud_root_) hud_->update(hud_root_, dt);
+        if (hud_skip_) hud_->update(hud_skip_, dt);
+    }
+    if (slow_on_) dt *= 0.5f;  // slow motion: the whole game at half speed
     time_ += dt;
     phase_time_ += dt;
     float speed_mult = diff_.name == "Hard" ? 2.0f : 1.0f;
+    if (glitch_on_) speed_mult *= 1.5f;
     flash_screen_ = std::max(0.0f, flash_screen_ - dt * 3);
     shake_ = std::max(0.0f, shake_ - dt);
 
     switch (phase_) {
         case Intro:
             move_camera(dt, 1.0f);
-            if (mover_.done || in.hit(SCE_CTRL_START) || in.confirm()) enter(Go);
+            if (mover_.done || in.hit(SCE_CTRL_START) || in.confirm() || in.hit(SCE_CTRL_RTRIGGER)) enter(Go);
             break;
         case Go:
             py_ = std::min(-2.5f, -4.5f + phase_time_ * 2.0f / 1.7f);
@@ -456,7 +508,7 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
         case GameOver:
             if (phase_time_ > 1.5f) {
                 if (in.confirm()) {
-                    start(st_, diff_index_, false);
+                    start(st_, diff_index_, false, opts_);
                     return Running;
                 }
                 if (in.cancel()) return Failed;
@@ -467,9 +519,12 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
     if (phase_ == Go || phase_ == Level || phase_ == Warning || phase_ == Boss || phase_ == BossDead) {
         if (phase_ != BossDead) update_player(dt, in);
         bool shooting = phase_ != BossDead && phase_ != Go && player_visible_ && dead_timer_ <= 0 &&
-                        (in.down(SCE_CTRL_SQUARE) || in.down(SCE_CTRL_CROSS) || in.down(SCE_CTRL_RTRIGGER));
+                        (opts_.one_hand || in.down(SCE_CTRL_SQUARE) || in.down(SCE_CTRL_CROSS) ||
+                         in.down(SCE_CTRL_RTRIGGER));
+        update_specials(dt);
         update_helpers(dt, shooting);
         update_shots(dt);
+        update_balls(dt);
         update_helper_shots(dt);
         spawn_minibosses();
         update_enemies(dt);
@@ -517,17 +572,93 @@ void RailGame::update_player(float dt, const Input &in) {
     pvx_ = mx;
 
     fire_cd_ -= dt;
-    bool shooting = in.down(SCE_CTRL_SQUARE) || in.down(SCE_CTRL_CROSS) || in.down(SCE_CTRL_RTRIGGER);
-    if (shooting && fire_cd_ <= 0) {
+    bool shooting = opts_.one_hand || in.down(SCE_CTRL_SQUARE) || in.down(SCE_CTRL_CROSS) || in.down(SCE_CTRL_RTRIGGER);
+    if (shooting && fire_cd_ <= 0 && shots_.size() < 120) {
         fire_cd_ = data_.fire_rate;
-        shots_.push_back({px_, py_ + 0.2f});
+        float y = py_ + 0.2f;
+        switch (opts_.bike) {
+            case 1:
+                // spread: five beams in a fan of -100..-80 degrees
+                for (int k = -2; k <= 2; k++) {
+                    float ang = k * 5 * DEG;
+                    shots_.push_back({px_ + k * 0.2f, y, std::sin(ang) * BULLET_SPEED, std::cos(ang) * BULLET_SPEED, 1, 1,
+                                      0, nullptr});
+                }
+                break;
+            case 2:
+                shots_.push_back({px_, y, 0, BULLET_SPEED * 15 / 18, 3, 2, 0, nullptr});
+                break;
+            default:
+                shots_.push_back({px_, y, 0, BULLET_SPEED, 3, 0, 0, nullptr});
+                break;
+        }
     }
     if (in.hit(SCE_CTRL_TRIANGLE) || in.hit(SCE_CTRL_CIRCLE) || in.hit(SCE_CTRL_LTRIGGER)) use_special();
 }
 
 void RailGame::use_special() {
-    if (charges_ <= 0) {
+    int sp = opts_.money ? bikes::Bomb : opts_.special;
+    auto no_special = [&]() {
         play("NoSpecial");
+        play("FeedbackNoSpecial");
+    };
+    if (sp == bikes::Slow || sp == bikes::IncSpeed) {
+        // the same key switches the bar special on and off
+        bool &on = sp == bikes::Slow ? slow_on_ : glitch_on_;
+        if (on) {
+            on = false;
+            if (sp == bikes::IncSpeed) glitch_lock_ = 1.0f;
+            return;
+        }
+        if (glitch_lock_ > 0) return;
+        if (special_ <= 0 && charges_ <= 0) {
+            no_special();
+            return;
+        }
+        if (special_ <= 0) {
+            charges_--;
+            special_ = 1;
+        }
+        on = true;
+        play("SpecialUse");
+        if (hud_) {
+            UiNode *fx = hud_node(sp == bikes::Slow ? "SlowMotion" : "SpecialGlitch");
+            if (fx) {
+                fx->on = true;
+                for (UiNode &c : fx->children) c.on = true;
+                hud_->restart(fx);
+                hud_->trigger(fx, "GoScale");
+                if (UiNode *a = hud_node("SpecialGlitch/SpeedGlitch_Anim")) {
+                    a->on = true;
+                    hud_->trigger(a, "GoScale");
+                }
+            }
+        }
+        return;
+    }
+    if (sp == bikes::Ball) {
+        // costs 0.4 of the bar; a charge pays when the bar is too low
+        if (special_ + charges_ < 0.4f) {
+            no_special();
+            return;
+        }
+        special_ -= 0.4f;
+        if (special_ < 0) {
+            charges_--;
+            special_ += 1;
+        }
+        float ang;
+        do {
+            ang = -70 + rnd() * 140;
+        } while (std::fabs(ang) < 30);
+        float v = 30.0f / UNIT_SCALE;
+        balls_.push_back({px_, py_ + 0.3f, std::sin(ang * DEG) * v, std::cos(ang * DEG) * v, 0, 0, 0});
+        play("SpecialUse");
+        return;
+    }
+    // bomb and love letter: one charge
+    if (charges_ <= 0) {
+        no_special();
         return;
     }
     charges_--;
@@ -536,6 +667,7 @@ void RailGame::use_special() {
     shake_ = 0.4f;
     bullets_to_coins();
     volleys_.clear();
+    if (sp == bikes::Waifu) waifu_t_ = 0;
     for (EnemyRt &e : enemies_) {
         if (e.state != 2 || e.def->boss || e.def->miniboss || e.def->phase == 1) continue;
         for (UnitRt &u : e.units)
@@ -543,31 +675,119 @@ void RailGame::use_special() {
     }
 }
 
+// A full bar: one more charge.
+void RailGame::special_gained() {
+    while (special_ >= 1) {
+        special_ -= 1;
+        charges_++;
+        ready_t_ = 3.0f;
+        play("VoiceSpecialReady");
+    }
+}
+
+void RailGame::update_specials(float dt) {
+    glitch_lock_ = std::max(0.0f, glitch_lock_ - dt);
+    if (waifu_t_ >= 0) {
+        waifu_t_ += dt;
+        if (waifu_t_ > 2.5f) waifu_t_ = -1;
+    }
+    ready_t_ = std::max(0.0f, ready_t_ - dt);
+    for (int k = 0; k < 2; k++) {
+        bool &on = k == 0 ? slow_on_ : glitch_on_;
+        if (!on) continue;
+        // slow motion empties the bar in 5 game seconds (10 real), the glitch in 10
+        special_ -= (k == 0 ? 0.2f : 0.1f) * dt;
+        if (special_ > 0) continue;
+        if (charges_ > 0) {
+            charges_--;
+            special_ += 1;
+            if (k == 0) play("SpecialSlowUse");
+        } else {
+            special_ = 0;
+            on = false;
+            if (k == 1) glitch_lock_ = 1.0f;
+        }
+    }
+}
+
+void RailGame::update_balls(float dt) {
+    for (size_t i = 0; i < balls_.size();) {
+        Ball &b = balls_[i];
+        b.age += dt;
+        b.hit_cd -= dt;
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        if (b.bounces < 6) {
+            if ((b.x < -7.9f && b.vx < 0) || (b.x > 7.9f && b.vx > 0)) {
+                b.vx = -b.vx;
+                b.bounces++;
+            }
+            if ((b.y < -4.4f && b.vy < 0) || (b.y > 4.4f && b.vy > 0)) {
+                b.vy = -b.vy;
+                b.bounces++;
+            }
+        }
+        if (b.hit_cd <= 0 && hit_enemy(b.x, b.y, 0.4f, 0.4f, BALL_DAMAGE)) b.hit_cd = 0.15f;
+        bool gone = b.age > 5 || std::fabs(b.x) > 10 || std::fabs(b.y) > 6;
+        if (gone) {
+            for (int n = 0; n < 10; n++) explode(b.x, b.y, 0.8f, RGBA8(140, 220, 255, 255));
+            balls_[i] = balls_.back();
+            balls_.pop_back();
+        } else {
+            i++;
+        }
+    }
+}
+
 void RailGame::update_shots(float dt) {
     for (size_t i = 0; i < shots_.size();) {
         Shot &s = shots_[i];
-        s.y += BULLET_SPEED * dt;
-        bool gone = s.y > 5.5f;
+        s.age += dt;
+        if (s.kind == 2 && s.age > 0.08f && s.age < 0.38f) {
+            // magnetic: pulled sideways by each enemy inside its circle
+            for (EnemyRt &e : enemies_) {
+                if (e.state != 2) continue;
+                for (UnitRt &r : e.units) {
+                    float ux, uy;
+                    if (!r.alive || !unit_local(e, r, ux, uy)) continue;
+                    float dx = ux - s.x, dy = uy - s.y;
+                    if (dx * dx + dy * dy < 2.5f * 2.5f) s.x += (dx > 0 ? 1 : -1) * 1.8f * dt;
+                }
+            }
+        }
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+        bool gone = s.y > 5.5f || std::fabs(s.x) > 9;
+        float reach = s.kind == 1 ? 0.15f * std::min(4.0f, 1 + s.age * 7) : 0.2f;
+        int damage = static_cast<int>(kShotDamage[s.kind] * damage_mult());
         // enemies first (they fly above the girl)
         for (size_t k = 0; !gone && k < enemies_.size(); k++) {
             EnemyRt &e = enemies_[k];
             if (e.state != 2) continue;
+            bool hit = false;
             for (size_t u = 0; u < e.units.size(); u++) {
                 UnitRt &r = e.units[u];
-                if (!r.alive) continue;
+                if (!r.alive || &r == s.last_hit) continue;
                 float ux, uy;
                 if (!unit_local(e, r, ux, uy)) continue;
                 const UnitDef &d = e.tmpl->units[u];
                 Box b{ux + d.col.cx, uy + d.col.cy, d.col.w, d.col.h, true};
-                if (!b.contains(s.x, s.y, 0.2f)) continue;
-                r.hp -= ENEMY_DAMAGE;
+                if (!b.contains(s.x, s.y, reach)) continue;
+                r.hp -= damage;
                 r.flash = 0.08f;
-                gone = true;
+                if (s.kind == 2) {
+                    s.last_hit = &r;  // flies on
+                } else {
+                    gone = true;
+                }
                 if (r.hp <= 0) kill_unit(e, r, true);
+                hit = true;
                 break;
             }
+            if (hit) break;
         }
-        if (!gone && hit_clothes(s.x + cam_x_, s.y + cam_y_)) gone = true;
+        // every garment hit costs a beam
+        if (!gone && hit_clothes(s.x + cam_x_, s.y + cam_y_) && --s.beams <= 0) gone = true;
         if (gone) {
             shots_[i] = shots_.back();
             shots_.pop_back();
@@ -913,10 +1133,7 @@ void RailGame::update_coins(float dt) {
         if (got) {
             score_ += static_cast<int>(1000 * diff_.points);
             special_ += diff_.name == "Hard" ? 0.012f : 0.008f;
-            if (special_ >= 1) {
-                special_ -= 1;
-                charges_++;
-            }
+            special_gained();
             play("StarPickup", 0.4f);
         }
         if (got || c.age > 6) {
@@ -1118,7 +1335,7 @@ bool RailGame::hit_enemy(float x, float y, float hw, float hh, int damage) {
             const UnitDef &d = e.tmpl->units[u];
             if (std::fabs(ux + d.col.cx - x) * 2 > d.col.w + hw * 2 || std::fabs(uy + d.col.cy - y) * 2 > d.col.h + hh * 2)
                 continue;
-            r.hp -= damage;
+            r.hp -= static_cast<int>(damage * damage_mult());
             r.flash = 0.08f;
             if (r.hp <= 0) kill_unit(e, r, true);
             return true;
@@ -1362,17 +1579,36 @@ void RailGame::draw_player() {
             draw::rect(x - 3, y - 8, 6, 16, a.text_color);
         }
     }
+    const Texture *shot_tex = tex(shot_sprite_);
     for (const Shot &s : shots_) {
         float x = sx(s.x), y = sy(s.y);
-        const Texture *t = tex(data_.bullet_sprite);
-        if (t) {
-            // the sprite points right; the shots fly up (rot -90 in the prefab)
-            for (int k = -1; k <= 1; k++) {
-                float w = (k == 0 ? 1.0f : 0.8f) * PX, h = (k == 0 ? 0.333f : 0.266f) * PX;
-                sprite(data_.bullet_sprite, x + k * 0.3f * PX, y + (k == 0 ? 0 : 5), w, h, 90, C_WHITE);
-            }
-        } else {
+        if (!shot_tex) {
             draw::rect(x - 2, y - 14, 4, 28, RGBA8(180, 240, 255, 255));
+            continue;
+        }
+        // the sprite points right; the shots fly up (rot -90 in the prefab)
+        if (s.kind == 1) {
+            float k = 0.5f * std::min(4.0f, 1 + s.age * 7);
+            float rot = std::atan2(s.vy, s.vx) / DEG;
+            sprite(shot_sprite_, x, y, 0.25f * k * PX * 2, 0.15f * k * PX * 2, rot, C_WHITE);
+        } else if (s.kind == 2) {
+            static const float kOff[3] = {0, -0.3f, 0.3f};
+            for (int b = 0; b < s.beams; b++)
+                sprite(shot_sprite_, x + kOff[b] * PX, y, 0.333f * PX, 0.333f * PX, time_ * 720 + b * 40, C_WHITE);
+        } else {
+            static const float kOff[3] = {0, -0.31f, 0.3f};
+            for (int b = 0; b < s.beams; b++) {
+                float w = (b == 0 ? 1.0f : 0.8f) * PX, h = (b == 0 ? 0.333f : 0.266f) * PX;
+                sprite(shot_sprite_, x + kOff[b] * PX, y + (b == 0 ? 0 : 5), w, h, 90, C_WHITE);
+            }
+        }
+    }
+    for (const Ball &b : balls_) {
+        float x = sx(b.x), y = sy(b.y);
+        if (tex("ENERGY_BALL")) {
+            sprite("ENERGY_BALL", x, y, 0.9f * PX, 0.9f * PX, time_ * 360, C_WHITE);
+        } else {
+            vita2d_draw_fill_circle(x, y, 22, RGBA8(140, 220, 255, 230));
         }
     }
     for (const Helper &h : helpers_) {
@@ -1386,9 +1622,9 @@ void RailGame::draw_player() {
     }
     if (!player_visible_ || dead_timer_ > 0) return;
     if (invuln_ > 0 && std::fmod(invuln_, 0.06f) < 0.03f) return;
-    const std::vector<std::string> *frames = &data_.ship_idle;
-    if (pvx_ < -0.3f && !data_.ship_left.empty()) frames = &data_.ship_left;
-    if (pvx_ > 0.3f && !data_.ship_right.empty()) frames = &data_.ship_right;
+    const std::vector<std::string> *frames = &ship_idle_;
+    if (pvx_ < -0.3f && !ship_left_.empty()) frames = &ship_left_;
+    if (pvx_ > 0.3f && !ship_right_.empty()) frames = &ship_right_;
     std::string name = frames->empty() ? "" : (*frames)[static_cast<int>(time_ * 10) % frames->size()];
     float w = data_.ship_w * PX, h = data_.ship_h * PX;
     if (tex(name)) {
@@ -1401,6 +1637,79 @@ void RailGame::draw_player() {
     }
 }
 
+UiNode *RailGame::hud_node(const std::string &path) {
+    auto it = hud_nodes_.find(path);
+    if (it != hud_nodes_.end()) return it->second;
+    UiNode *n = hud_ ? hud_->find("HUD/" + path) : nullptr;
+    if (!n && hud_) log_printf("hud.json: HUD/%s missing", path.c_str());
+    hud_nodes_[path] = n;
+    return n;
+}
+
+void RailGame::setup_hud() {
+    if (!hud_ || !hud_root_) return;
+    for (const char *p : {"TutorialSpecialPause", "EnemyHud", "GameOver", "FinalScore", "ScrollModeHud", "SlowMotion",
+                          "SpecialGlitch", "Gui_PlayerHD_Main/Holder_ScoreSpecialSummer",
+                          "Gui_PlayerHD_Main/Holder_Score/StarGroup/FiveStarsFeedback",
+                          "Gui_PlayerHD_Main/Life/txtLifeBigInMiddle", "EnemyHud/Slider_EnemyLife/Txt_BossHP"})
+        if (UiNode *n = hud_node(p)) n->on = false;
+    if (UiNode *n = hud_node("Gui_PlayerHD_Main/OneHandMode")) n->on = opts_.one_hand;
+    if (UiNode *n = hud_node("Gui_PlayerHD_Main/Special/BigStar/Img_bomb")) {
+        n->has_image = true;
+        n->sprite = opts_.money ? "MONEY" : bikes::special(opts_.special).sprite;
+    }
+    // the diamond's prismatic material: its texture without the shader
+    if (UiNode *n = hud_node("Gui_PlayerHD_Main/TopBar/TopBarMiddle")) {
+        n->has_image = tex("FRONT") != nullptr;
+        n->sprite = "FRONT";
+    }
+    if (hud_skip_) hud_skip_->on = true;
+    for (UiNode *n : {hud_root_, hud_skip_})
+        if (n) hud_->restart(n);
+}
+
+void RailGame::draw_original_hud() {
+    char buf[32];
+    auto text = [&](const std::string &path, const std::string &t) {
+        if (UiNode *n = hud_node(path)) n->set_text(t);
+    };
+    const std::string M = "Gui_PlayerHD_Main/";
+    snprintf(buf, sizeof(buf), "%07d", std::min(score_, 9999999));
+    text(M + "Holder_Score/StarGroup/SCORE/txtScore", buf);
+    float step = std::max(1.0f, total_enemy_score_ * diff_.points / 6.0f);
+    int stars = std::min(5, static_cast<int>(score_ / step));
+    if (UiNode *g = hud_node(M + "Holder_Score/StarGroup")) {
+        const std::string full = tex("STAR_BAR") ? std::string("STAR_BAR") : data_.star_full;
+        int k = 0;
+        for (UiNode &c : g->children)
+            if (c.name == "img_smalStar") c.sprite = k++ < stars ? full : std::string("STAR_BAR_EMPTY");
+    }
+    if (UiNode *n = hud_node(M + "Special/SpecialBar")) n->fill_x = std::min(1.0f, std::max(0.0f, special_));
+    text(M + "Special/BigStar/Txt_SpecialQnt", std::to_string(charges_));
+    int pct = cloth_percent();
+    if (UiNode *n = hud_node(M + "ClothesScore/Slider_ClothesScore/Fill Area/Fill")) n->fill_x = pct / 100.0f;
+    text(M + "ClothesScore/Txt_Clothes%", std::to_string(pct) + "%");
+    text(M + "Life/Txt_PlayerLife", std::to_string(std::max(0, lives_)));
+    // "special ready" blinks while a charge waits
+    if (UiNode *n = hud_node(M + "SpecialReady/Tutorial_Special"))
+        n->on = (charges_ > 0 || ready_t_ > 0) && std::fmod(time_, 0.5f) < 0.25f;
+    if (UiNode *n = hud_node("SpecialGlitch")) n->on = glitch_on_;
+    UiNode *boss = hud_node("EnemyHud");
+    if (boss) boss->on = false;
+    if (boss && phase_ == Boss && boss_enemy_ >= 0) {
+        const EnemyRt &b = enemies_[boss_enemy_];
+        int hp = 0, max_hp = 0;
+        for (size_t u = 0; u < b.units.size(); u++) {
+            max_hp += b.tmpl->units[u].hp;
+            if (b.units[u].alive) hp += std::max(0, b.units[u].hp);
+        }
+        boss->on = max_hp > 0;
+        if (UiNode *f = hud_node("EnemyHud/Slider_EnemyLife/Fill Area/Fill"))
+            f->fill_x = max_hp > 0 ? static_cast<float>(hp) / max_hp : 0;
+    }
+    hud_->draw(hud_root_, 0, 0);
+}
+
 void RailGame::draw_hud() {
     if (phase_ == Photo) {
         draw::text(SCREEN_W / 2, SCREEN_H - 14, C_DIM, 0.8f,
@@ -1410,8 +1719,16 @@ void RailGame::draw_hud() {
         return;
     }
     if (phase_ == Intro) {
-        draw::text(SCREEN_W - 14, SCREEN_H - 14, C_DIM, 0.8f, "START: skip", 2);
+        if (hud_ && hud_skip_) {
+            hud_->draw(hud_skip_, 0, 0);  // "skip intro? R"
+        } else {
+            draw::text(SCREEN_W - 14, SCREEN_H - 14, C_DIM, 0.8f, "START: skip", 2);
+        }
         draw::text(24, 40, C_WHITE, 1.4f, st_->girl_name);
+        return;
+    }
+    if (hud_ && hud_root_) {
+        draw_original_hud();
         return;
     }
     char buf[32];
@@ -1454,6 +1771,26 @@ void RailGame::draw_overlay() {
     auto panel = [](float h) {
         draw::rect(0, SCREEN_H / 2 - h / 2, SCREEN_W, h, RGBA8(10, 5, 25, 200));
     };
+    if (waifu_t_ >= 0) {
+        // love letter: W A I F U, one after the other, flickering colours
+        static const char *kLetters[] = {"PW", "PA", "PI", "PF", "PU"};
+        static const unsigned kFlicker[] = {C_WHITE, C_ACCENT, static_cast<unsigned>(RGBA8(120, 230, 255, 255)),
+                                            static_cast<unsigned>(RGBA8(255, 240, 110, 255))};
+        unsigned c = kFlicker[static_cast<int>(waifu_t_ / 0.05f) % 4];
+        float fade = waifu_t_ > 2.0f ? (2.5f - waifu_t_) / 0.5f : 1.0f;
+        for (int i = 0; i < 5; i++) {
+            float t = waifu_t_ - i * 0.15f;
+            if (t < 0) continue;
+            float k = std::min(1.0f, t / 0.2f);
+            float x = SCREEN_W / 2.0f + (i - 2) * 2.4f * PX, y = SCREEN_H / 2.0f;
+            float size = 2.2f * PX * (1.6f - 0.6f * k);
+            if (tex(kLetters[i])) {
+                sprite(kLetters[i], x, y, size, size, 0, with_alpha(c, fade * k));
+            } else {
+                draw::text(x, y + 20, with_alpha(c, fade * k), 3.0f, std::string(1, "WAIFU"[i]), 1);
+            }
+        }
+    }
     if (phase_ == Warning) {
         if (std::fmod(phase_time_, 0.5f) < 0.35f) {
             panel(90);

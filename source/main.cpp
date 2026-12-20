@@ -56,6 +56,8 @@ struct SaveData {
     int tinder = 0;       // 1: phone girl selection, 0: world map
     int last_stage = -1;  // stage played last (the bear waits there)
     int language = 0;     // LanguageManager index chosen on the first screen
+    int bike = 0;         // bike chosen last (0..2)
+    int special = 0;      // special chosen last (bikes::Special)
 
     void load(size_t levels) {
         best.assign(levels, 0);
@@ -74,6 +76,8 @@ struct SaveData {
         tinder = j["is_tinder"].integer(0);
         last_stage = j["last_stage"].integer(-1);
         language = j["language"].integer(0);
+        bike = j["bike"].integer(0);
+        special = j["special"].integer(0);
         for (int i = 0; i < kRailStages; i++) {
             rail_best[i] = j["rail_best"][i].integer(0);
             rail_stars[i] = j["rail_stars"][i].integer(0);
@@ -96,6 +100,8 @@ struct SaveData {
         j.set("is_tinder", Json::from(static_cast<double>(tinder)));
         j.set("last_stage", Json::from(static_cast<double>(last_stage)));
         j.set("language", Json::from(static_cast<double>(language)));
+        j.set("bike", Json::from(static_cast<double>(bike)));
+        j.set("special", Json::from(static_cast<double>(special)));
         Json rb = Json::make_array(), rs = Json::make_array(), rc = Json::make_array(), rl = Json::make_array();
         for (int i = 0; i < kRailStages; i++) {
             rb.push(Json::from(static_cast<double>(rail_best[i])));
@@ -664,6 +670,8 @@ void App::load_original_menu() {
     p.difficulty = &save_.difficulty;
     p.tinder = &save_.tinder;
     p.last_stage = &save_.last_stage;
+    p.bike = &save_.bike;
+    p.special = &save_.special;
     p.music_volume = &save_.music_volume;
     p.sound_volume = &save_.sound_volume;
     p.save = [this]() { save_.save(); };
@@ -698,7 +706,12 @@ void App::update_original_menu(float dt) {
             if (!st) break;
             stage_choice_ = k;
             assets_.unload_level_textures();
-            rail_game_->start(st, menu_->chosen_difficulty(), false);
+            RailGame::Options o;
+            o.bike = menu_->chosen_bike();
+            o.special = menu_->chosen_special();
+            o.one_hand = menu_->one_hand();
+            o.money = menu_->money();
+            rail_game_->start(st, menu_->chosen_difficulty(), false, o);
             playing_rail_ = true;
             return_screen_ = Screen::Stages;
             screen_ = Screen::Playing;
@@ -761,7 +774,10 @@ void App::update_rail_stages() {
         menu_sound();
         save_.save();
         assets_.unload_level_textures();
-        rail_game_->start(st, save_.difficulty, false);
+        RailGame::Options o;
+        o.bike = save_.bike;
+        o.special = save_.special;
+        rail_game_->start(st, save_.difficulty, false, o);
         playing_rail_ = true;
         return_screen_ = Screen::Stages;
         screen_ = Screen::Playing;

@@ -1,5 +1,7 @@
 #include "assets.hpp"
 
+#include <cstdio>
+
 #include <algorithm>
 #include <cctype>
 
@@ -55,6 +57,14 @@ const Texture *Assets::texture(const std::string &name) {
     if (failed_.count(name)) return nullptr;
 
     std::string rel = manifest_["textures"][name].str();
+    if (rel.empty()) {
+        // pictures added by hand, without a manifest entry (e.g. the intro room)
+        std::string extra = "gfx/extra/" + name + ".png";
+        if (FILE *f = std::fopen(data_path(extra).c_str(), "rb")) {
+            std::fclose(f);
+            rel = extra;
+        }
+    }
     if (rel.empty()) {
         log_printf("texture '%s' is not in manifest.json", name.c_str());
         failed_[name] = true;

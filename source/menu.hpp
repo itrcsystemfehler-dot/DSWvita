@@ -22,6 +22,8 @@ struct MenuProgress {
     float *music_volume = nullptr, *sound_volume = nullptr;
     int *tinder = nullptr;      // 1: phone ("tinder") girl selection, 0: world map (default)
     int *last_stage = nullptr;  // stage played last, -1: none
+    int *bike = nullptr;        // 0..2 (bikes.hpp)
+    int *special = nullptr;     // bikes::Special
     std::function<void()> save;
     std::function<void()> reset_save;
     std::function<bool(int)> stage_exists;          // stage_N.json is there
@@ -43,9 +45,13 @@ public:
 
     int chosen_stage() const { return chosen_stage_; }
     int chosen_difficulty() const { return difficulty_; }
+    int chosen_bike() const { return bike_; }
+    int chosen_special() const { return special_; }
+    bool one_hand() const { return one_hand_; }
+    bool money() const { return money_; }  // bonus stage: the MONEY special (a bomb)
 
 private:
-    enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Map, Info, GameMode };
+    enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Map, Info, OneHand, Bike, Special, GameMode };
     struct Girl {
         int stage = 0;
         std::string name, map_name, card_name, logo, job, blood, tags, description;
@@ -66,6 +72,20 @@ private:
     int girl_ = 0;
     int difficulty_ = 2;
     int chosen_stage_ = -1;
+    // pages between the info page and the game mode
+    int bike_ = 0, special_ = 0, onehand_choice_ = 1;
+    bool one_hand_ = false, money_ = false;
+    bool girl_complete() const;
+    void enter_bike();
+    void draw_pages();
+    // bike select: the preview ship shoots its pattern (screen pixels)
+    struct PreviewShot {
+        float x, y, vx, w, h;
+    };
+    std::vector<PreviewShot> shots_;
+    float shot_cd_ = 0;
+    void update_shots(float dt);
+    void draw_shots();
 
     // camera: canvas point in the screen centre
     float view_y_ = 0, view_from_ = 0, view_to_ = 0, view_t_ = 1;

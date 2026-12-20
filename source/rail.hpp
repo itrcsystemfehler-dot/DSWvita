@@ -6,6 +6,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -14,14 +15,28 @@
 #include "input.hpp"
 #include "stage.hpp"
 
+class Ui;
+struct UiNode;
+
+// Choices of the bike and special select pages.
+struct RailOptions {
+    int bike = 0;           // bikes.hpp
+    int special = 0;        // bikes::Special
+    bool one_hand = false;  // auto fire
+    bool money = false;     // bonus stage: MONEY (a bomb)
+};
+
 class RailGame {
 public:
     enum Result { Running, Cleared, Failed, Quit };
 
+    using Options = RailOptions;
+
     RailGame(Assets &assets, const GameData &data);
+    ~RailGame();
 
     // gallery: skip the shooting, start in photo mode without clothes.
-    void start(const StageDef *stage, int difficulty, bool gallery = false);
+    void start(const StageDef *stage, int difficulty, bool gallery = false, const Options &opts = Options());
     Result update(float dt, const Input &in);
     void draw();
 
@@ -90,8 +105,17 @@ private:
         bool red;
         float age;
     };
+    // A player shot of the bike's pattern; beams are its "lives".
     struct Shot {
-        float x, y;
+        float x, y, vx, vy;
+        int beams;
+        int kind;  // bike
+        float age;
+        const void *last_hit;  // magnetic shots fly on through an enemy
+    };
+    struct Ball {
+        float x, y, vx, vy, age, hit_cd;
+        int bounces;
     };
     struct Coin {
         float x, y, vx, vy, age;
@@ -136,6 +160,12 @@ private:
     int total_enemy_score_ = 0;
     float special_ = 0;
     int charges_ = 0;
+    Options opts_;
+    bool slow_on_ = false, glitch_on_ = false;
+    float glitch_lock_ = 0;
+    float waifu_t_ = -1;  // love letter on screen
+    float ready_t_ = 0;   // "special ready"
+    std::vector<Ball> balls_;
     float flash_screen_ = 0;
     float shake_ = 0;
 
@@ -162,6 +192,14 @@ private:
     unsigned rng_ = 0x2545F491u;
 
     std::map<std::string, int> sounds_;
+
+    // The original HUD (stages/hud.json), drawn by a Ui of its own.
+    std::unique_ptr<Ui> hud_;
+    UiNode *hud_root_ = nullptr, *hud_skip_ = nullptr;
+    UiNode *hud_node(const std::string &path);
+    std::map<std::string, UiNode *> hud_nodes_;
+    void setup_hud();
+    void draw_original_hud();
 
     // helpers
     float rnd();
@@ -193,6 +231,13 @@ private:
     bool unit_local(const EnemyRt &e, const UnitRt &u, float &x, float &y) const;
     void hurt_player();
     void use_special();
+    void special_gained();
+    void update_specials(float dt);
+    void update_balls(float dt);
+    float damage_mult() const { return glitch_on_ ? 2.0f : 1.0f; }
+    // the bike's ship sprites (game.json's when the bike's are missing) and shot
+    std::vector<std::string> ship_idle_, ship_left_, ship_right_;
+    std::string shot_sprite_;
     void update_items(float dt);
     void update_helpers(float dt, bool shooting);
     void update_helper_shots(float dt);
