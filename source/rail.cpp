@@ -179,6 +179,11 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const 
     slow_on_ = glitch_on_ = false;
     glitch_lock_ = 0;
     waifu_t_ = -1;
+    waifu_cleared_ = waifu_ring_ = false;
+    bomb_hearts_ = false;
+    puffs_.clear();
+    glitch_emit_ = 0;
+    glitch_fx_t_ = -1;
     ready_t_ = 0;
     balls_.clear();
     point_texts_.clear();
@@ -334,7 +339,24 @@ void RailGame::preload() {
     for (const char *s : {"Explosion2", "sprite_toonGlow_a", "particles", "mira", "star_1_3", "star_2_4", "star_3_4",
                           "star_4_4", "star_5_4"})
         add(s);
-    for (const char *s : {"ENERGY_BALL", "PW", "PA", "PI", "PF", "PU", "FRONT", "STAR_BAR", "STAR_BAR_EMPTY"}) add(s);
+    for (const char *s : {"FRONT", "STAR_BAR", "STAR_BAR_EMPTY"}) add(s);
+    // the pictures of the chosen special
+    switch (opts_.money ? bikes::Bomb : opts_.special) {
+        case bikes::Slow:
+            for (const char *s : {"BAR_EMPTY_2", "BAR_FILL_1"}) add(s);
+            break;
+        case bikes::IncSpeed:
+            for (const char *s : {"BAR_EMPTY_2", "BAR_FILL_1", "SPEED_PARTICLE", "GLITCH"}) add(s);
+            break;
+        case bikes::Ball:
+            for (const char *s : {"explosion_2_00", "SHOOT_TRAIL_BALL"}) add(s);
+            break;
+        case bikes::Waifu:
+            for (const char *s : {"PW", "PA", "PI", "PF", "PU", "PH"}) add(s);
+            break;
+        default:
+            break;
+    }
     for (const std::string &s : {data_.bullet_sprite, data_.enemy_bullet_sprite, data_.coin_sprite, data_.reticle_sprite,
                                  data_.star_empty, data_.star_full, data_.special_bar, diff_.icon})
         add(s);
@@ -387,6 +409,10 @@ void RailGame::enter(Phase p) {
             py_ = trans_root_ ? -2.5f : -4.5f;
             invuln_ = 1.7f;
             if (trans_root_) {
+                // the intro skipped before the curtain was through: GoTransition
+                // does not touch the curtain, so it would stay where it stopped
+                if (UiNode *c = trans_root_->find("TransitionReady")) c->on = false;
+                if (UiNode *c = trans_root_->find("TRANSITION")) c->on = false;
                 hud_->trigger(trans_root_, "goGo");  // GO! banner with its flash
                 play("VoiceGo");
             }
@@ -589,7 +615,7 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
     time_ += dt;
     phase_time_ += dt;
     float speed_mult = diff_.name == "Hard" ? 2.0f : 1.0f;
-    if (glitch_on_) speed_mult *= 1.5f;
+    if (glitch_on_) speed_mult *= 2.0f;  // the camera rail at double speed
     flash_screen_ = std::max(0.0f, flash_screen_ - dt * 3);
     shake_ = std::max(0.0f, shake_ - dt);
 
@@ -663,16 +689,22 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
                          in.down(SCE_CTRL_RTRIGGER));
         update_specials(dt);
         update_helpers(dt, shooting);
-        update_shots(dt);
+        // at 30 fps a shot flies 1.1 units a frame: two half steps keep it
+        // from jumping over small enemies and garments
+        int steps = dt > 1.0f / 45 ? 2 : 1;
+        for (int k = 0; k < steps; k++) {
+            update_shots(dt / steps);
+            update_helper_shots(dt / steps);
+        }
         update_balls(dt);
-        update_helper_shots(dt);
         spawn_minibosses();
         update_enemies(dt);
         update_items(dt);
-        update_bullets(dt);
+        for (int k = 0; k < steps; k++) update_bullets(dt / steps);
         update_coins(dt);
     }
     update_sparks(dt);
+    update_puffs(dt);
     update_booms(dt);
     update_bomb(dt);
 
@@ -752,7 +784,10 @@ void RailGame::use_special() {
         bool &on = sp == bikes::Slow ? slow_on_ : glitch_on_;
         if (on) {
             on = false;
-            if (sp == bikes::IncSpeed) glitch_lock_ = 1.0f;
+            if (sp == bikes::IncSpeed) {
+                glitch_lock_ = 1.0f;
+                glitch_fx_t_ = 0;  // GlitchPowerUpExit
+            }
             return;
         }
         if (glitch_lock_ > 0) return;
@@ -766,6 +801,7 @@ void RailGame::use_special() {
         }
         on = true;
         play("SpecialUse");
+        if (sp == bikes::IncSpeed) glitch_fx_t_ = 0;  // GlitchPowerUp
         if (hud_) {
             UiNode *fx = hud_node(sp == bikes::Slow ? "SlowMotion" : "SpecialGlitch");
             if (fx) {
@@ -792,12 +828,12 @@ void RailGame::use_special() {
             charges_--;
             special_ += 1;
         }
-        float ang;
-        do {
-            ang = -70 + rnd() * 140;
-        } while (std::fabs(ang) < 30);
-        float v = 30.0f / UNIT_SCALE;
-        balls_.push_back({px_, py_ + 0.3f, std::sin(ang * DEG) * v, std::cos(ang * DEG) * v, 0, 0, 0});
+        // ObjectPingPong: speed 30, first straight up
+        Ball b{};
+        b.x = px_;
+        b.y = py_ + 0.3f;
+        b.vy = 30.0f / UNIT_SCALE;
+        balls_.push_back(b);
         play("SpecialUse");
         return;
     }
@@ -808,6 +844,12 @@ void RailGame::use_special() {
     }
     charges_--;
     play("SpecialUse");
+    if (sp == bikes::Waifu && !opts_.money) {
+        // PlayerSpecialWaifu: the letters do the work (update_waifu)
+        waifu_t_ = 0;
+        waifu_cleared_ = waifu_ring_ = false;
+        return;
+    }
     bullets_to_coins();
     volleys_.clear();
     if (sp == bikes::Bomb && !opts_.money) {
@@ -820,7 +862,6 @@ void RailGame::use_special() {
     }
     flash_screen_ = 1;
     shake_ = 0.4f;
-    if (sp == bikes::Waifu) waifu_t_ = 0;
     for (EnemyRt &e : enemies_) {
         if (e.state != 2 || e.def->boss || e.def->miniboss || e.def->phase == 1) continue;
         for (UnitRt &u : e.units)
@@ -840,9 +881,24 @@ void RailGame::special_gained() {
 
 void RailGame::update_specials(float dt) {
     glitch_lock_ = std::max(0.0f, glitch_lock_ - dt);
-    if (waifu_t_ >= 0) {
-        waifu_t_ += dt;
-        if (waifu_t_ > 2.5f) waifu_t_ = -1;
+    update_waifu(dt);
+    if (glitch_fx_t_ >= 0) {
+        glitch_fx_t_ += dt;
+        if (glitch_fx_t_ > 0.5f) glitch_fx_t_ = -1;
+    }
+    // SpecialGlitch: two speed-line emitters at the top corners shoot
+    // SPEED_PARTICLE down (25 per second each, speed 43.1, 0.6 s, 25 degree cone)
+    if (glitch_on_) {
+        glitch_emit_ += dt * 25.21f;
+        while (glitch_emit_ >= 1) {
+            glitch_emit_ -= 1;
+            for (float ex : {-6.41f, 6.46f}) {
+                float a = (rnd() - 0.5f) * 25 * DEG;
+                float v = 43.1f / UNIT_SCALE;
+                puffs_.push_back({ex + (rnd() - 0.5f) * 1.6f, 3.62f, std::sin(a) * v, -std::cos(a) * v, 0.6f, 0.6f, 1.0f,
+                                  -90, C_WHITE, 1.0f, "SPEED_PARTICLE"});
+            }
+        }
     }
     ready_t_ = std::max(0.0f, ready_t_ - dt);
     for (int k = 0; k < 2; k++) {
@@ -858,37 +914,237 @@ void RailGame::update_specials(float dt) {
         } else {
             special_ = 0;
             on = false;
-            if (k == 1) glitch_lock_ = 1.0f;
+            if (k == 1) {
+                glitch_lock_ = 1.0f;
+                glitch_fx_t_ = 0;
+            }
         }
     }
 }
 
 void RailGame::update_balls(float dt) {
+    const float v = 30.0f / UNIT_SCALE;
     for (size_t i = 0; i < balls_.size();) {
         Ball &b = balls_[i];
         b.age += dt;
-        b.hit_cd -= dt;
         b.x += b.vx * dt;
         b.y += b.vy * dt;
+        // ObjectPingPong: at a screen wall a new random direction of -70..70
+        // degrees (not -30..30) away from it; no more bounces after 6
         if (b.bounces < 6) {
-            if ((b.x < -7.9f && b.vx < 0) || (b.x > 7.9f && b.vx > 0)) {
-                b.vx = -b.vx;
-                b.bounces++;
-            }
-            if ((b.y < -4.4f && b.vy < 0) || (b.y > 4.4f && b.vy > 0)) {
-                b.vy = -b.vy;
+            int wall = 0;
+            if (b.x < -7.9f && b.vx < 0) wall = 1;
+            if (b.x > 7.9f && b.vx > 0) wall = 2;
+            if (b.y < -4.4f && b.vy < 0) wall = 3;
+            if (b.y > 4.4f && b.vy > 0) wall = 4;
+            if (wall) {
+                float ang;
+                do {
+                    ang = -70 + rnd() * 140;
+                } while (std::fabs(ang) < 30);
+                b.vx = std::sin(ang * DEG) * v;
+                b.vy = std::cos(ang * DEG) * v;
+                if (wall == 1) b.vx = std::fabs(b.vx);
+                if (wall == 2) b.vx = -std::fabs(b.vx);
+                if (wall == 3) b.vy = std::fabs(b.vy);
+                if (wall == 4) b.vy = -std::fabs(b.vy);
                 b.bounces++;
             }
         }
-        if (b.hit_cd <= 0 && hit_enemy(b.x, b.y, 0.4f, 0.4f, BALL_DAMAGE)) b.hit_cd = 0.15f;
+        // 10000 to every enemy part it flies into (box 2 x 2), it stays
+        constexpr float kHalf = 1.0f / UNIT_SCALE;
+        for (EnemyRt &e : enemies_) {
+            if (e.state != 2) continue;
+            for (size_t u = 0; u < e.units.size(); u++) {
+                UnitRt &r = e.units[u];
+                if (!r.alive) continue;
+                bool known = false;
+                for (int k = 0; k < b.nseen; k++) known = known || b.seen[k] == &r;
+                if (known) continue;
+                float ux, uy;
+                unit_local(e, r, ux, uy);
+                const UnitDef &d = e.tmpl->units[u];
+                if (std::fabs(ux + d.col.cx - b.x) * 2 > d.col.w + kHalf * 2 ||
+                    std::fabs(uy + d.col.cy - b.y) * 2 > d.col.h + kHalf * 2)
+                    continue;
+                if (b.nseen < 48) b.seen[b.nseen++] = &r;
+                r.hp -= BALL_DAMAGE;
+                r.flash = 0.08f;
+                if (r.hp <= 0) kill_unit(e, r, true);
+            }
+        }
+        // 50 HP to every garment it flies into
+        int id = hit_clothes(b.x + cam_x_, b.y + cam_y_, b.cloth_hit, b.ncloth, 50);
+        if (id >= 0 && b.ncloth < 8) b.cloth_hit[b.ncloth++] = id;
+        // the particle ball: explosion_2_00, 40 per second, 0.4 s, size 1.7,
+        // speed 5, white to red at alpha 0.26, fading out
+        b.emit += dt * 40;
+        while (b.emit >= 1) {
+            b.emit -= 1;
+            float a = rnd() * 360 * DEG, sp = 5.0f / UNIT_SCALE * rnd();
+            float k = rnd();
+            unsigned c = RGBA8(255, static_cast<int>(255 * (1 - k)), static_cast<int>(255 * (1 - k)), 255);
+            puffs_.push_back({b.x, b.y, std::cos(a) * sp, std::sin(a) * sp, 0.4f, 0.4f, 1.7f / UNIT_SCALE, rnd() * 360, c,
+                              0.26f, "explosion_2_00"});
+        }
+        // trail points (newest first)
+        for (int k = std::min(b.ntrail, 15); k > 0; k--) {
+            b.trail_x[k] = b.trail_x[k - 1];
+            b.trail_y[k] = b.trail_y[k - 1];
+            b.trail_t[k] = b.trail_t[k - 1];
+        }
+        b.trail_x[0] = b.x;
+        b.trail_y[0] = b.y;
+        b.trail_t[0] = b.age;
+        b.ntrail = std::min(16, b.ntrail + 1);
         bool gone = b.age > 5 || std::fabs(b.x) > 10 || std::fabs(b.y) > 6;
         if (gone) {
-            for (int n = 0; n < 10; n++) explode(b.x, b.y, 0.8f, RGBA8(140, 220, 255, 255));
             balls_[i] = balls_.back();
             balls_.pop_back();
         } else {
             i++;
         }
+    }
+}
+
+void RailGame::update_puffs(float dt) {
+    for (size_t i = 0; i < puffs_.size();) {
+        Puff &p = puffs_[i];
+        p.life -= dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        if (p.life <= 0) {
+            puffs_[i] = puffs_.back();
+            puffs_.pop_back();
+        } else {
+            i++;
+        }
+    }
+    if (puffs_.size() > 400) puffs_.erase(puffs_.begin(), puffs_.begin() + (puffs_.size() - 400));
+}
+
+void RailGame::draw_puffs() {
+    for (const Puff &p : puffs_) {
+        float k = p.life / p.max_life;
+        const Texture *t = tex(p.sprite);
+        if (!t) continue;
+        float w = p.size * PX, h = w;
+        if (t->w > 0 && t->h > 0) h = w * t->h / t->w;
+        sprite(p.sprite, sx(p.x), sy(p.y), w, h, p.rot, with_alpha(p.color, p.alpha * k));
+    }
+}
+
+// PlayerSpecialWaifu (clip PlayerSpecialHentai_Idle, 9.97 s): six letters fly
+// across the screen one after the other, blinking, each with a trail of its
+// own picture. While its collider is on, a letter blows up every normal
+// enemy it touches (tag PlayerBomb). At 8.03 s ClearEnemiesAndBullets (white
+// flash, shake, enemy bullets gone), from 8 s the heart ring of the bomb.
+namespace {
+struct Key {
+    float t, v;
+};
+struct LetterDef {
+    const char *sprite;
+    std::vector<Key> x, y;
+    float on0, on1, hit0, hit1;
+};
+const LetterDef kLetters[6] = {
+    {"PW", {{0, 9.04f}, {4, -9.04f}}, {{0, 5.31f}, {4, -5.31f}}, 0, 4, 1.033f, 3.1f},                       // H
+    {"PA", {{0, 0}, {1, -9.04f}, {5, 9.04f}}, {{0, 7.73f}, {1, 5.31f}, {5, -5.31f}}, 1, 5, 1.8f, 4.467f},     // E
+    {"PI", {{0, 0}, {1.967f, -9.4f}, {5.967f, 9.4f}}, {{0, 7.73f}, {1.967f, 0}}, 1.967f, 5.967f, 2.767f, 5.167f},  // N
+    {"PF", {{0, 0}, {3, -8.9f}, {7, 8.9f}}, {{0, 7.73f}, {3, -5.5f}, {7, 5.5f}}, 3, 7, 3.933f, 5.8f},        // T
+    {"PU", {{0, 0}, {4.733f, 9.5f}, {8.733f, -9.5f}}, {{0, 7.73f}, {4.733f, 0}}, 4.733f, 8.733f, 5.167f, 8.267f},  // I
+    {"PH", {{0, 0}}, {{0, 7.73f}, {5.967f, -5.48f}, {9.967f, 5.48f}}, 5.967f, 8.067f, 6.933f, 8.767f},     // A
+};
+constexpr float kWaifuTime = 9.967f;
+
+float curve(const std::vector<Key> &k, float t) {
+    if (t <= k.front().t) return k.front().v;
+    for (size_t i = 0; i + 1 < k.size(); i++)
+        if (t <= k[i + 1].t) return k[i].v + (k[i + 1].v - k[i].v) * (t - k[i].t) / (k[i + 1].t - k[i].t);
+    return k.back().v;
+}
+}  // namespace
+
+void RailGame::update_waifu(float dt) {
+    if (waifu_t_ < 0) return;
+    float t0 = waifu_t_;
+    waifu_t_ += dt;
+    float t = waifu_t_;
+    for (const LetterDef &l : kLetters) {
+        if (t < l.on0 || t >= l.on1) continue;
+        float x = curve(l.x, t), y = curve(l.y, t);
+        // trail: its own picture, 20 per second, 0.4 s, size 1.7
+        int n = static_cast<int>(t * 20) - static_cast<int>(std::max(t0, l.on0) * 20);
+        for (int k = 0; k < n; k++)
+            puffs_.push_back({x, y, 0, 0, 0.4f, 0.4f, 1.7f, 0, C_WHITE, 1.0f, l.sprite});
+        if (t < l.hit0 || t >= l.hit1) continue;
+        constexpr float kHalf = 1.0f;  // box 1 x 1 at scale 2
+        for (EnemyRt &e : enemies_) {
+            if (e.state != 2 || e.def->boss || e.def->miniboss || e.def->phase == 1) continue;
+            for (size_t u = 0; u < e.units.size(); u++) {
+                UnitRt &r = e.units[u];
+                if (!r.alive) continue;
+                float ux, uy;
+                unit_local(e, r, ux, uy);
+                const UnitDef &d = e.tmpl->units[u];
+                if (std::fabs(ux + d.col.cx - x) * 2 > d.col.w + kHalf * 2 ||
+                    std::fabs(uy + d.col.cy - y) * 2 > d.col.h + kHalf * 2)
+                    continue;
+                kill_unit(e, r, true);
+            }
+        }
+    }
+    if (!waifu_ring_ && t >= 8.0f) {
+        waifu_ring_ = true;
+        bomb_t_ = 0;
+        bomb_x_ = bomb_y_ = 0;
+        bomb_hearts_ = true;
+        bomb_second_clear_ = true;
+    }
+    if (!waifu_cleared_ && t >= 8.033f) {
+        waifu_cleared_ = true;
+        flash_screen_ = 1;
+        shake_ = std::max(shake_, 0.4f);
+        play("SpecialUse");
+        bullets_to_coins();
+        volleys_.clear();
+    }
+    if (t >= kWaifuTime) waifu_t_ = -1;
+}
+
+void RailGame::draw_waifu() {
+    if (waifu_t_ < 0) return;
+    float t = waifu_t_;
+    // grey blink every 0.05 s: white -> 0.478 -> white
+    float ph = std::fmod(t, 0.05f) / 0.05f;
+    float g = 1 - 0.522f * (ph < 0.5f ? ph * 2 : 2 - ph * 2);
+    int c = static_cast<int>(255 * g);
+    for (const LetterDef &l : kLetters) {
+        if (t < l.on0 || t >= l.on1) continue;
+        float x = curve(l.x, t), y = curve(l.y, t);
+        sprite(l.sprite, sx(x), sy(y), 3.0f * PX, 3.0f * PX, 0, RGBA8(c, c, c, 255));
+    }
+}
+
+// Feedback_SlowBar: the small bar under the bike while slow motion or the
+// speed glitch is on (BAR EMPTY_2 / BAR FILL 1, 1.12 x 0.1, filled from the left)
+void RailGame::draw_special_bar() {
+    if (!(slow_on_ || glitch_on_) || !player_visible_ || dead_timer_ > 0) return;
+    float w = 1.12f * PX, h = 0.1f * PX;
+    float x = sx(px_ + 0.019f), y = sy(py_ - 1.084f);
+    float k = std::max(0.0f, std::min(1.0f, special_));
+    if (tex("BAR_EMPTY_2")) {
+        sprite("BAR_EMPTY_2", x, y, w, h, 0, C_WHITE);
+    } else {
+        draw::rect(x - w / 2, y - h / 2, w, h, RGBA8(40, 40, 40, 200));
+    }
+    if (k <= 0) return;
+    float fw = w * k;
+    if (tex("BAR_FILL_1")) {
+        sprite("BAR_FILL_1", x - w / 2 + fw / 2, y, fw, h, 0, C_WHITE);
+    } else {
+        draw::rect(x - w / 2, y - h / 2, fw, h, RGBA8(255, 220, 0, 255));
     }
 }
 
@@ -933,7 +1189,8 @@ void RailGame::update_shots(float dt) {
         s.y += s.vy * dt;
         bool gone = s.y > 5.5f || std::fabs(s.x) > 9;
         float reach = s.kind == 1 ? 0.15f * std::min(4.0f, 1 + s.age * 7) : 0.2f;
-        int damage = static_cast<int>(kShotDamage[s.kind] * damage_mult());
+        // SPEED GLITCH sets the main shot (PlayerBullet) to 2000
+        int damage = glitch_on_ && s.kind == 0 ? 2000 : kShotDamage[s.kind];
         // enemies first (they fly above the girl)
         for (size_t k = 0; !gone && k < enemies_.size(); k++) {
             EnemyRt &e = enemies_[k];
@@ -960,9 +1217,20 @@ void RailGame::update_shots(float dt) {
             }
             if (hit) break;
         }
-        // every garment hit costs a beam; the rest flies on through the clothes
-        if (!gone && hit_clothes(s.x + cam_x_, s.y + cam_y_, -1, kClothDamage[s.kind]) >= 0 && --s.beams <= 0)
-            gone = true;
+        // as in the original the clothes never stop a shot: each garment it
+        // flies into takes one hit and costs one of its beams, the rest flies
+        // on to the enemies behind or on the clothes
+        if (!gone) {
+            int id = hit_clothes(s.x + cam_x_, s.y + cam_y_, s.cloth_hit, s.ncloth, kClothDamage[s.kind]);
+            if (id >= 0) {
+                if (s.ncloth < 6) {
+                    s.cloth_hit[s.ncloth++] = id;
+                } else {
+                    s.cloth_hit[5] = id;
+                }
+                if (--s.beams <= 0) gone = true;
+            }
+        }
         if (gone) {
             shots_[i] = shots_.back();
             shots_.pop_back();
@@ -993,11 +1261,27 @@ bool RailGame::group_open(const GroupDef &g) const {
 }
 
 int RailGame::hit_clothes(float x, float y, int skip, int damage) {
+    // the old meaning of skip: that garment, when it is the first, is not hit again
+    for (const GroupDef &g : st_->groups) {
+        for (const PieceDef &p : g.pieces)
+            if (piece_open(g, p) && p.col.contains(x, y)) return p.id == skip ? skip : hit_clothes(x, y, nullptr, 0, damage);
+        if (group_open(g) && g.col.contains(x, y))
+            return 100000 + g.id == skip ? skip : hit_clothes(x, y, nullptr, 0, damage);
+    }
+    return -1;
+}
+
+int RailGame::hit_clothes(float x, float y, const int *skip, int nskip, int damage) {
     if (damage <= 0) damage = CLOTH_DAMAGE;
+    auto skipped = [&](int id) {
+        for (int k = 0; k < nskip; k++)
+            if (skip[k] == id) return true;
+        return false;
+    };
     for (const GroupDef &g : st_->groups) {
         for (const PieceDef &p : g.pieces) {
             if (!piece_open(g, p) || !p.col.contains(x, y)) continue;
-            if (p.id == skip) return skip;
+            if (skipped(p.id)) continue;
             PartRt &r = pieces_[p.id];
             r.hp -= damage;
             r.seen = true;
@@ -1013,7 +1297,7 @@ int RailGame::hit_clothes(float x, float y, int skip, int damage) {
             return p.id;
         }
         if (group_open(g) && g.col.contains(x, y)) {
-            if (100000 + g.id == skip) return skip;
+            if (skipped(100000 + g.id)) continue;
             PartRt &r = groups_[g.id];
             r.hp -= damage;
             r.seen = true;
@@ -1750,8 +2034,11 @@ void RailGame::draw() {
         draw_reticles();
         draw_enemies();
         draw_player();
+        draw_special_bar();
     }
     draw_booms();
+    draw_puffs();
+    draw_waifu();
     draw_bomb();
     for (const Spark &s : sparks_) {
         float a = s.life / s.max_life;
@@ -1759,6 +2046,22 @@ void RailGame::draw() {
         draw::rect(sx(s.x) - r / 2, sy(s.y) - r / 2, r, r, with_alpha(s.color, a));
     }
     if (flash_screen_ > 0) draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(255, 255, 255, static_cast<int>(flash_screen_ * 160)));
+    if (glitch_fx_t_ >= 0) {
+        // GlitchPowerUp / Exit: 0.5 s of scanline jitter and digital glitch,
+        // strongest in the middle; here torn colour strips across the screen
+        float k = 1 - std::fabs(glitch_fx_t_ / 0.25f - 1);
+        unsigned seed = static_cast<unsigned>(glitch_fx_t_ * 60) * 2654435761u + 7;
+        int strips = 2 + static_cast<int>(k * 8);
+        for (int i = 0; i < strips; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            float y = (seed >> 8) % SCREEN_H;
+            seed = seed * 1664525u + 1013904223u;
+            float h = 2 + (seed >> 8) % 14;
+            float off = (static_cast<int>((seed >> 4) % 61) - 30) * k;
+            unsigned c = i % 2 ? RGBA8(0, 255, 255, static_cast<int>(70 * k)) : RGBA8(255, 0, 160, static_cast<int>(70 * k));
+            draw::rect(off, y, SCREEN_W, h, c);
+        }
+    }
     if (warn_ && warn_t_ >= 0) warn_ui_->draw(warn_root_, 0, 0);
     draw_hud();
     draw_overlay();
@@ -1969,12 +2272,21 @@ void RailGame::draw_player() {
         }
     }
     for (const Ball &b : balls_) {
-        float x = sx(b.x), y = sy(b.y);
-        if (tex("ENERGY_BALL")) {
-            sprite("ENERGY_BALL", x, y, 0.9f * PX, 0.9f * PX, time_ * 360, C_WHITE);
-        } else {
-            vita2d_draw_fill_circle(x, y, 22, RGBA8(140, 220, 255, 230));
+        // SHOOT_TRAIL_BALL: 0.5 s of the path, 0.4 wide, fading out
+        bool trail = tex("SHOOT_TRAIL_BALL") != nullptr;
+        for (int k = 0; trail && k + 1 < b.ntrail; k++) {
+            float age = b.age - b.trail_t[k + 1];
+            if (age > 0.5f) break;
+            float x0 = b.trail_x[k], y0 = b.trail_y[k], x1 = b.trail_x[k + 1], y1 = b.trail_y[k + 1];
+            float len = std::sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+            if (len <= 0) continue;
+            float ang = std::atan2(y1 - y0, x1 - x0) / DEG;
+            sprite("SHOOT_TRAIL_BALL", sx((x0 + x1) / 2), sy((y0 + y1) / 2), len * PX + 1, 0.4f * PX * (1 - age / 0.5f), ang,
+                   with_alpha(C_WHITE, 1 - age / 0.5f));
         }
+        // the ball itself is made of particles (draw_puffs); without its
+        // picture a plain dot
+        if (!tex("explosion_2_00")) vita2d_draw_fill_circle(sx(b.x), sy(b.y), 22, RGBA8(255, 140, 140, 200));
     }
     for (const Helper &h : helpers_) {
         if (!h.as) continue;
@@ -2160,26 +2472,6 @@ void RailGame::draw_overlay() {
     auto panel = [](float h) {
         draw::rect(0, SCREEN_H / 2 - h / 2, SCREEN_W, h, RGBA8(10, 5, 25, 200));
     };
-    if (waifu_t_ >= 0) {
-        // love letter: W A I F U, one after the other, flickering colours
-        static const char *kLetters[] = {"PW", "PA", "PI", "PF", "PU"};
-        static const unsigned kFlicker[] = {C_WHITE, C_ACCENT, static_cast<unsigned>(RGBA8(120, 230, 255, 255)),
-                                            static_cast<unsigned>(RGBA8(255, 240, 110, 255))};
-        unsigned c = kFlicker[static_cast<int>(waifu_t_ / 0.05f) % 4];
-        float fade = waifu_t_ > 2.0f ? (2.5f - waifu_t_) / 0.5f : 1.0f;
-        for (int i = 0; i < 5; i++) {
-            float t = waifu_t_ - i * 0.15f;
-            if (t < 0) continue;
-            float k = std::min(1.0f, t / 0.2f);
-            float x = SCREEN_W / 2.0f + (i - 2) * 2.4f * PX, y = SCREEN_H / 2.0f;
-            float size = 2.2f * PX * (1.6f - 0.6f * k);
-            if (tex(kLetters[i])) {
-                sprite(kLetters[i], x, y, size, size, 0, with_alpha(c, fade * k));
-            } else {
-                draw::text(x, y + 20, with_alpha(c, fade * k), 3.0f, std::string(1, "WAIFU"[i]), 1);
-            }
-        }
-    }
     if (phase_ == Warning && !warn_) {
         if (std::fmod(phase_time_, 0.5f) < 0.35f) {
             panel(90);
@@ -2405,9 +2697,12 @@ void RailGame::update_bomb(float dt) {
         bomb_second_clear_ = true;  // a second sweep for bullets fired meanwhile
         bullets_to_coins();
     }
-    // the ring is a child of the bike: it moves with it
-    bomb_x_ = px_;
-    bomb_y_ = py_;
+    // the ring is a child of the bike: it moves with it (the waifu's stays
+    // in the middle of the screen)
+    if (!bomb_hearts_) {
+        bomb_x_ = px_;
+        bomb_y_ = py_;
+    }
     float r = bomb_radius();
     for (EnemyRt &e : enemies_) {
         if (e.state != 2 || e.def->boss || e.def->miniboss || e.def->phase == 1) continue;
@@ -2422,26 +2717,32 @@ void RailGame::update_bomb(float dt) {
             if (dx * dx + dy * dy < reach * reach) kill_unit(e, ur, true);
         }
     }
-    if (bomb_t_ > kBombTime) bomb_t_ = -1;
+    if (bomb_t_ > kBombTime) {
+        bomb_t_ = -1;
+        bomb_hearts_ = false;
+    }
 }
 
 void RailGame::draw_bomb() {
     if (bomb_t_ < 0) return;
     // white flash over the screen, alpha 0.57, gone after 0.67 s
-    float fl = 0.57f * (1 - bomb_t_ / 0.67f);
+    float fl = bomb_hearts_ ? 0 : 0.57f * (1 - bomb_t_ / 0.67f);
     if (fl > 0) draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(255, 255, 255, static_cast<int>(fl * 255)));
     float a = std::min(1.0f, bomb_t_ / 0.33f);
     if (bomb_t_ > 1.0f) a *= std::max(0.0f, 1 - (bomb_t_ - 1.0f) / (kBombTime - 1.0f));
     if (a <= 0) return;
     float r = bomb_radius();
     float size = std::max(0.05f, r / 5) * PX;  // the drops grow with the ring (r / 5)
-    const Texture *t = tex("SHOOT_3_66e724");
+    // the waifu's ring: pink PH hearts (1/0/0.476)
+    const char *name = bomb_hearts_ ? "PH" : "SHOOT_3_66e724";
+    const Texture *t = tex(name);
     float aspect = t && t->h > 0 ? static_cast<float>(t->w) / t->h : 1.0f;
-    unsigned col = RGBA8(255, 255, 255, static_cast<int>(a * 255));
+    unsigned col = bomb_hearts_ ? RGBA8(255, 0, 121, static_cast<int>(a * 255)) : RGBA8(255, 255, 255, static_cast<int>(a * 255));
     for (int i = 0; i < 24; i++) {
         float ang = i * 15 * DEG;
         float x = bomb_x_ + std::cos(ang) * r, y = bomb_y_ + std::sin(ang) * r;
         // the drop's picture points right: turned to point outwards
-        sprite(t ? "SHOOT_3_66e724" : "", sx(x), sy(y), size * aspect, size, i * 15.0f, t ? col : RGBA8(120, 240, 255, static_cast<int>(a * 255)));
+        sprite(t ? name : "", sx(x), sy(y), size * aspect, size, bomb_hearts_ ? 0 : i * 15.0f,
+               t ? col : RGBA8(120, 240, 255, static_cast<int>(a * 255)));
     }
 }

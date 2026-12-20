@@ -88,9 +88,13 @@ private:
     std::deque<Job> todo_;
     std::vector<Job> done_;
     size_t done_bytes_ = 0;
+    size_t inflight_bytes_ = 0;  // being decoded right now (all workers)
     std::set<std::string> pending_;  // requested, not yet in cache_ (main thread only)
-    std::thread thread_;  // host builds; on the Vita a kernel thread with a big stack
-    int vita_thread_ = -1;
+    // two decoders: PNG reading is slow, and the card and the CPU work
+    // better side by side (host: std::thread, Vita: kernel threads)
+    static constexpr int kWorkers = 2;
+    std::thread thread_[kWorkers];
+    int vita_thread_[kWorkers] = {-1, -1};
     bool started_ = false;
     bool stop_ = false;
     void start_worker();
