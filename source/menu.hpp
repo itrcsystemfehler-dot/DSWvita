@@ -37,7 +37,8 @@ public:
     OriginalMenu(Assets &assets, Ui &ui, const GameData &data, MenuProgress progress);
 
     void enter_main();
-    // Back from a stage: the phone shows that girl again.
+    // Back from a stage: the phone shows that girl again (or the gallery,
+    // when the stage was opened there).
     void enter_girls(int stage_index);
 
     Action update(float dt, const Input &in);
@@ -51,12 +52,13 @@ public:
     bool money() const { return money_; }  // bonus stage: the MONEY special (a bomb)
 
 private:
-    enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Map, Info, OneHand, Bike, Special, GameMode };
+    enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Map, Info, OneHand, Bike, Special, GameMode, Launch, GalleryGrid };
     struct Girl {
         int stage = 0;
         std::string name, map_name, card_name, logo, job, blood, tags, description;
         int stars_needed = 0;
         bool bonus = false, dlc = false;
+        std::string avatar;  // selectorSprite (gallery tile)
     };
 
     Assets &assets_;
@@ -78,6 +80,19 @@ private:
     bool girl_complete() const;
     void enter_bike();
     void draw_pages();
+    // after GO!: back to the city, the bike jumps off over the water and a
+    // black curtain sweeps over the screen (Motorbike_MainMenu_Loading)
+    float launch_t_ = 0;
+    int launch_sounds_ = 0;
+    float end_x_ = 0;
+    void reset_launch();
+    // gallery (Menu_Gallery): page 0 the 13 main girls + ACADEMY, page 1 the
+    // 7 Academy girls + back arrow; a complete girl (97 %) opens photo mode
+    int gal_page_ = 0, gal_sel_ = 0;
+    bool from_gallery_ = false;
+    int gallery_girl(int page, int tile) const;  // index into girls_, -1: none
+    void update_gallery(int dx, int dy, bool ok, bool back, const Input &in, Action &out);
+    void draw_gallery();
     // bike select: the preview ship shoots its pattern (screen pixels)
     struct PreviewShot {
         float x, y, vx, w, h;

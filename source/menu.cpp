@@ -41,7 +41,8 @@ const std::string MINFO = MAP + "/Girl_UnlockInfos";
 // script driven ones (camera, menu panels, card swipe) that the code does.
 const std::vector<std::string> kAutoAnimators = {
     "Title_Letters", "TextStart", "Star",  "Topbar_Points",       "CityMapBG",        "Tower",
-    "MenuGirls",     "SelectLanguage",     "DlcLogoChangeSprite", "BtnGirl_MapSelector", "TinderMenuDisable"};
+    "MenuGirls",     "SelectLanguage",     "DlcLogoChangeSprite", "BtnGirl_MapSelector", "TinderMenuDisable",
+    "Motorbike_MainMenu", "MultipleGallery"};
 
 constexpr float BEAR_SPEED = 800;  // MapSelector pixels per second (NavMesh agent speed 10)
 constexpr float MAP_ZOOM = 0.86f;  // size of the map at its start zoom, measured on the PC version
@@ -118,6 +119,7 @@ OriginalMenu::OriginalMenu(Assets &assets, Ui &ui, const GameData &data, MenuPro
         x.stars_needed = g["unlockByStars"].integer(1) ? g["qntStarsToUnlock"].integer(0) : 0;
         x.bonus = g["isBonusStage"].integer(0) != 0;
         x.dlc = g["dlcType"].integer(0) != 0;
+        x.avatar = g["selectorSprite"].str();
         girls_.push_back(x);
     }
     if (prog_.difficulty) difficulty_ = *prog_.difficulty;
@@ -185,9 +187,32 @@ void OriginalMenu::setup_nodes() {
 
 // ----------------------------------------------------------------- state
 
-void OriginalMenu::enter_main() { go(Main); }
+void OriginalMenu::enter_main() {
+    reset_launch();
+    go(Main);
+}
+
+// The bike and the curtain back where they were before GO!.
+void OriginalMenu::reset_launch() {
+    UiNode *bg = n(S + "/BG_Other", false);
+    if (!bg) return;
+    ui_.restart(bg);
+    show(S + "/BG_Other/Motorcicle", true);
+    show(S + "/BG_Other/Motorcicle 2", false);
+    if (UiNode *e = n(S + "/BG_Other/MOUNTAINS END", false)) {
+        if (end_x_ == 0) end_x_ = e->px;
+        e->px = end_x_;
+    }
+    if (UiNode *b = n(S + "/BG_Other/Balloon_LetsGo", false)) b->alpha = 0;
+}
 
 void OriginalMenu::enter_girls(int stage_index) {
+    reset_launch();
+    if (from_gallery_) {
+        from_gallery_ = false;
+        go(GalleryGrid);
+        return;
+    }
     for (size_t i = 0; i < girls_.size(); i++)
         if (girls_[i].stage == stage_index) girl_ = static_cast<int>(i);
     bool tinder = !map_ || (prog_.tinder && *prog_.tinder == 1);
@@ -218,11 +243,27 @@ void OriginalMenu::pan_to(float y) {
 void OriginalMenu::go(Screen s) {
     screen_ = s;
     screen_time_ = 0;
+    show("Menu_Gallery", s == GalleryGrid);
+    show(S, s != GalleryGrid);
+    if (s == GalleryGrid) {
+        // the gallery covers the start view
+        if (UiNode *g = n("Menu_Gallery", false)) g->kx = g->ky = 1;
+        show("Menu_Gallery/BigGirl_UI", false);
+        view_y_ = view_to_ = 0;
+        view_t_ = 1;
+        return;
+    }
     bool start = s == Main || s == QuitAsk || s == Options || s == Sounds || s == Controls || s == ResetAsk ||
-                 s == Credits;
+                 s == Credits || s == Launch;
     if (start) {
+        if (s == Launch) {
+            show(GI, false);
+            fade(n(PH), false);
+            if (map_) fade(map_, false);
+        }
         bool opts = s == Options || s == Sounds || s == Controls || s == ResetAsk;
         show(OPT, s == Main || s == QuitAsk);
+        show(SO + "/TextStart", false);
         show(OPT + "/Btn_Quit/AreYouSure_Holder", s == QuitAsk);
         show(MO, opts);
         show(BO, s == Options || s == ResetAsk);
@@ -231,8 +272,8 @@ void OriginalMenu::go(Screen s) {
         show(MO + "/Controls", s == Controls);
         show(CR, s == Credits);
         show(SO + "/WaifuScreen", s == Main || s == QuitAsk);
-        show(SO + "/Title_Letters", s != Credits);
-        show(SO + "/ShadowTitle_Letters", s != Credits);
+        show(SO + "/Title_Letters", s != Credits && s != Launch);
+        show(SO + "/ShadowTitle_Letters", s != Credits && s != Launch);
         if (view_to_ != 0) pan_to(0);
         return;
     }
@@ -834,7 +875,12 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
                             go(Phone);
                         }
                         break;
-                    case 1: return Gallery;
+                    case 1:
+                        gal_page_ = 0;
+                        gal_sel_ = 0;
+                        if (UiNode *gg = n("Menu_Gallery/Girls_Gallery", false)) ui_.restart(gg);
+                        go(GalleryGrid);
+                        break;
                     case 2:
                         option_choice_ = 0;
                         go(Options);
@@ -984,6 +1030,24 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
                 if (swipe_ == 0) c->off_x = std::fabs(c->off_x) < 0.01f ? 0.0f : -c->off_x * 0.7f;
             break;
         }
+        case Launch: {
+            launch_t_ += dt;
+            static const float kWater[] = {0.333f, 0.667f, 1.317f, 1.833f, 2.167f, 2.483f};
+            while (launch_sounds_ < 6 && launch_t_ >= kWater[launch_sounds_]) {
+                launch_sounds_++;
+                play("WaterSound", 0.7f);
+            }
+            if (ui_.take_event("EndTitleLoading") || launch_t_ > 4.2f || (launch_t_ > 0.5f && in.hit(SCE_CTRL_START))) {
+                return Play;
+            }
+            break;
+        }
+        case GalleryGrid: {
+            Action a = None;
+            update_gallery(dx, dy, ok, back, in, a);
+            if (a != None) return a;
+            break;
+        }
         case Map:
             update_map(dt, dx, dy, ok, back, in.hit(SCE_CTRL_RTRIGGER) || in.hit(SCE_CTRL_TRIANGLE));
             break;
@@ -1068,7 +1132,12 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
                 if (prog_.save) prog_.save();
                 chosen_stage_ = girls_.empty() ? -1 : girls_[girl_].stage;
                 if (prog_.last_stage) *prog_.last_stage = chosen_stage_;
-                return Play;
+                reset_launch();
+                go(Launch);
+                launch_t_ = 0;
+                launch_sounds_ = 0;
+                if (UiNode *bg = n(S + "/BG_Other")) ui_.trigger(bg, "loading");
+                play("LoadingWaterJet");
             }
             break;
         }
@@ -1149,6 +1218,11 @@ void OriginalMenu::draw() {
     }
 
     draw_pages();
+    if (screen_ == GalleryGrid) draw_gallery();
+    if (screen_ == Launch) {
+        const bikes::Bike &bk = bikes::get(bike_);
+        set_sprite(S + "/BG_Other/Motorcicle 2/img_motorcylce", bk.menu[static_cast<int>(time_ / 0.1f) % bk.menu.size()]);
+    }
     ui_.draw(root_, 0, view_y_);
     if (screen_ == Bike) draw_shots();
 
@@ -1159,5 +1233,133 @@ void OriginalMenu::draw() {
                                       "CROSS IN PHOTO MODE   PHOTO",     "CIRCLE   BACK"};
         for (int i = 0; i < 6; i++)
             ui_.text("upheavtt", 30, 180, 150 + i * 44, 600, 40, 4, C_WHITE, lines[i], true, RGBA8(0, 0, 0, 255));
+    }
+}
+
+// ------------------------------------------------------------------ gallery
+// Page 0: 7 x 2 tiles (girls 0..12), the ACADEMY tile on the 14th place.
+// Page 1: 4 + 3 Academy girls (stages 13..19), the arrow back on the left.
+
+namespace {
+const std::string GAL = "Menu_Gallery/Girls_Gallery";
+constexpr int kGalCols[2] = {7, 4};
+constexpr int kGalTiles[2] = {13, 7};
+
+std::string gal_tile(int page, int tile) {
+    std::string base = GAL + "/Girls" + std::to_string(page) + "/Content/GirlGallery_MainGame";
+    return tile == 0 ? base : base + " (" + std::to_string(tile) + ")";
+}
+std::string gal_switch(int page) {
+    return GAL + "/Girls" + std::to_string(page) + (page == 0 ? "/Btn_GirlsAcademy/RightKey" : "/Btn_GirlsNormal/RightKey");
+}
+}  // namespace
+
+int OriginalMenu::gallery_girl(int page, int tile) const {
+    int stage = page == 0 ? tile : 13 + tile;
+    for (size_t i = 0; i < girls_.size(); i++)
+        if (girls_[i].stage == stage) return static_cast<int>(i);
+    return -1;
+}
+
+void OriginalMenu::update_gallery(int dx, int dy, bool ok, bool back, const Input &in, Action &out) {
+    int cols = kGalCols[gal_page_], tiles = kGalTiles[gal_page_];
+    int sw = tiles;  // the page switch button
+    int before = gal_sel_;
+    auto to_page = [&](int page) {
+        if (page == gal_page_) return;
+        if (UiNode *g = n(GAL, false)) ui_.trigger(g, page == 1 ? "ToTab1" : "ToTab0");
+        gal_page_ = page;
+        gal_sel_ = page == 1 ? 0 : 6;
+        play("MenuPressed");
+    };
+    if (in.hit(SCE_CTRL_RTRIGGER)) {
+        to_page(1);
+        return;
+    }
+    if (in.hit(SCE_CTRL_LTRIGGER)) {
+        to_page(0);
+        return;
+    }
+    if (gal_sel_ == sw) {
+        // page 0: the ACADEMY tile sits in row 2, column 7; page 1: the arrow left of row 2
+        if (gal_page_ == 0 && dx < 0) gal_sel_ = 12;
+        if (gal_page_ == 0 && dy < 0) gal_sel_ = 6;
+        if (gal_page_ == 1 && dx > 0) gal_sel_ = 4;
+        if (gal_page_ == 1 && dy < 0) gal_sel_ = 0;
+    } else {
+        int r = gal_sel_ / cols, c = gal_sel_ % cols;
+        if (dx) {
+            c += dx;
+            if (gal_page_ == 1 && c < 0) {
+                gal_sel_ = sw;
+            } else if (c >= 0 && c < cols) {
+                int t = r * cols + c;
+                gal_sel_ = t < tiles ? t : sw;
+            }
+        }
+        if (dy && gal_sel_ != sw) {
+            int t = (r + dy) * cols + c;
+            if (r + dy >= 0 && r + dy < 2) gal_sel_ = t < tiles ? t : sw;
+        }
+    }
+    if (gal_sel_ != before) play("MenuSelected");
+    if (back) {
+        play("BtnMenuBack");
+        if (gal_page_ == 1) {
+            to_page(0);
+        } else {
+            go(Main);
+        }
+        return;
+    }
+    if (!ok) return;
+    if (gal_sel_ == sw) {
+        to_page(1 - gal_page_);
+        return;
+    }
+    int g = gallery_girl(gal_page_, gal_sel_);
+    int cloth = g >= 0 && prog_.cloth && girls_[g].stage < static_cast<int>(prog_.cloth->size())
+                    ? (*prog_.cloth)[girls_[g].stage]
+                    : 0;
+    if (g < 0 || !unlocked(g) || cloth < 97) {
+        play("BtnMenuBack");  // only complete girls open
+        return;
+    }
+    play("MenuPressed");
+    chosen_stage_ = girls_[g].stage;
+    from_gallery_ = true;
+    out = Gallery;
+}
+
+void OriginalMenu::draw_gallery() {
+    for (int page = 0; page < 2; page++) {
+        for (int t = 0; t < kGalTiles[page]; t++) {
+            std::string path = gal_tile(page, t);
+            UiNode *tile = n(path, false);
+            if (!tile) continue;
+            int g = gallery_girl(page, t);
+            int stage = g >= 0 ? girls_[g].stage : -1;
+            int cloth = stage >= 0 && prog_.cloth && stage < static_cast<int>(prog_.cloth->size()) ? (*prog_.cloth)[stage] : 0;
+            int stars = stage >= 0 && prog_.stars && stage < static_cast<int>(prog_.stars->size()) ? (*prog_.stars)[stage] : 0;
+            bool complete = cloth >= 97;
+            bool open = g >= 0 && unlocked(g) && complete;
+            tile->has_image = true;
+            tile->sprite = open && !girls_[g].avatar.empty() ? girls_[g].avatar : "LOCKED_DLC_c9d5c6";
+            ui_.select(tile, page == gal_page_ && t == gal_sel_);
+            if (UiNode *f = tile->find("BarFill_Cloth/Gallery_GirlBar/Gallery_GirlBarFill")) f->fill = complete ? 1.0f : cloth / 100.0f;
+            if (UiNode *x = tile->find("BarFill_Cloth/Gallery_GirlBar/Gallery_GirlPercent"))
+                x->set_text(complete ? "COMPLETE" : std::to_string(cloth) + "%");
+            bool bonus = g >= 0 && girls_[g].bonus;
+            if (UiNode *st = tile->child("StarsGallery")) {
+                st->on = !bonus;
+                for (int k = 0; k < 5; k++)
+                    if (UiNode *u = st->child("Star" + std::to_string(k) + "_Unlock")) u->on = k < stars;
+            }
+        }
+        if (UiNode *b = n(gal_switch(page), false)) {
+            bool sel = page == gal_page_ && gal_sel_ == kGalTiles[page];
+            if (ui_.has_select_fx(b)) ui_.select(b, sel);
+            else b->scale = sel ? 1.15f : 1.0f;
+        }
     }
 }

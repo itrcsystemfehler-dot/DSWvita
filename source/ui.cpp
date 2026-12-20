@@ -352,6 +352,10 @@ UiNode *Ui::find(const std::string &path) {
 }
 
 const Texture *Ui::tex(const std::string &name) {
+    // Lens1..3 are the lens flare materials (Particles/Additive) of the
+    // intro: their texture is FUNDO_LENS_FLARE_N
+    if (name.size() == 5 && name.compare(0, 4, "Lens") == 0 && name[4] >= '1' && name[4] <= '3')
+        return assets_.find_texture(std::string("FUNDO_LENS_FLARE_") + name[4]);
     return assets_.find_texture(name);
 }
 
@@ -447,7 +451,9 @@ void Ui::draw_rec(UiNode *n, const Xf &xf, float vx, float vy) {
 
     // a Mask shows its own graphic only when menu.json kept its sprite
     if (visible && n->has_image && (!n->mask || !n->sprite.empty())) {
-        unsigned col = with_alpha(mul_color(n->color, n->tint), xf.alpha);
+        // additive lens flare (tint 0.5): about half as strong with normal blending
+        float lens = n->sprite.size() == 5 && n->sprite.compare(0, 4, "Lens") == 0 ? 0.5f : 1.0f;
+        unsigned col = with_alpha(mul_color(n->color, n->tint), xf.alpha * lens);
         const Texture *t = tex(n->sprite);
         if (t && t->w > 0 && t->h > 0) {
             float scx = w / t->w, scy = h / t->h;
@@ -711,7 +717,9 @@ void Ui::update_rec(UiNode *n, float dt) {
                     if (!(e.first > prev && e.first <= n->anim_t + 1e-4f)) continue;
                     if (e.second == "DisableThis") {
                         hide = true;
-                    } else if (events_.size() < 64) {
+                    } else {
+                        // nobody takes most events: keep the newest ones
+                        if (events_.size() >= 64) events_.erase(events_.begin());
                         events_.push_back(e.second);
                     }
                 }
@@ -881,6 +889,32 @@ std::vector<std::string> wrap_lines(const std::string &s, float w, bool wrap, Wi
 void Ui::text(const std::string &font_name, float px_size, float x, float y, float w, float h, int align,
               unsigned color, const std::string &raw, bool outline, unsigned ocol, bool wrap) {
     int size = std::max(6, static_cast<int>(px_size + 0.5f));
+    // A box made for one line (names on the cards): like Unity's Best Fit the
+    // text gets smaller until it fits on one line, instead of wrapping out of
+    // the box.
+    if (wrap && h < px_size * 1.6f && w > 0) {
+        char fk[40];
+        std::snprintf(fk, sizeof fk, "\x1f%d|%d", size, static_cast<int>(w));
+        std::string fit_key = font_name + "\x1f" + raw + fk;
+        auto hit = fit_.find(fit_key);
+        if (hit != fit_.end()) {
+            size = hit->second;
+        } else {
+        vita2d_font *probe = static_cast<vita2d_font *>(font(font_name, size));
+        std::string flat = plain(raw);
+        if (flat.find('\n') == std::string::npos) {
+            for (int i = 0; i < 10 && size > 8; i++) {
+                float tw = probe ? static_cast<float>(vita2d_font_text_width(probe, size, flat.c_str()))
+                                 : static_cast<float>(draw::text_width(size / 20.0f, flat));
+                if (tw <= w * 1.02f) break;
+                size = std::max(8, static_cast<int>(size * 0.9f));
+                probe = static_cast<vita2d_font *>(font(font_name, size));
+            }
+        }
+        if (fit_.size() > 600) fit_.clear();
+        fit_[fit_key] = size;
+        }
+    }
     vita2d_font *vf = static_cast<vita2d_font *>(font(font_name, size));
 
     auto width = [&](const std::string &line) -> float {

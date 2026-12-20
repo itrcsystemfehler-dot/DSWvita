@@ -24,6 +24,8 @@ struct RailOptions {
     int special = 0;        // bikes::Special
     bool one_hand = false;  // auto fire
     bool money = false;     // bonus stage: MONEY (a bomb)
+    float speed = 10;       // pause menu SPEED 5..15 (10 = the bike's own speed)
+    int deadzone = 1;       // pause menu DEADZONE 0..9 (stick dead zone in tenths)
 };
 
 class RailGame {
@@ -43,6 +45,8 @@ public:
     int score() const { return score_; }
     int stars() const { return stars_; }
     int cloth_percent() const;
+    // SPEED / DEADZONE as set in the pause menu (saved by the caller)
+    const Options &options() const { return opts_; }
 
 private:
     enum Phase { Intro, Go, Level, Warning, Boss, BossDead, Results, Photo, GameOver };
@@ -112,6 +116,7 @@ private:
         int kind;  // bike
         float age;
         const void *last_hit;  // magnetic shots fly on through an enemy
+        int last_cloth;        // shots fly on through the clothes and hit each part once
     };
     struct Ball {
         float x, y, vx, vy, age, hit_cd;
@@ -129,7 +134,26 @@ private:
         int hp = 0, max_hp = 1;
         bool alive = true;
         float flash = 0;
+        bool seen = false;  // hit once: the sight and the HP number show
+        float grow = 0;     // sight size 0..1 of the collider
+        float shake = 0;    // the number jitters after a hit
     };
+    // floating "+500" of a collected star
+    struct PointText {
+        float x, y, age;
+        int value;
+    };
+    std::vector<PointText> point_texts_;
+    // ExplosionBurstHD (sheet Explosion2 4 x 2, glow), clothes particles
+    struct Boom {
+        int kind;  // 0 explosion, 1 glow, 2 clothes particle
+        float x, y, vx, vy, delay, age, life, size, rot, spin, gravity;
+    };
+    std::vector<Boom> booms_;
+    void burst(float x, float y, bool miniboss);
+    void cloth_burst(float x, float y, bool big);
+    void update_booms(float dt);
+    void draw_booms();
 
     Assets &assets_;
     const GameData &data_;
@@ -141,7 +165,16 @@ private:
     float phase_time_ = 0;
     float time_ = 0;
     bool paused_ = false;
-    int pause_choice_ = 0;
+    // pause menu (Pause_Main of hud.json): 0 speed, 1 deadzone, 2 resume,
+    // 3 restart, 4 controls, 5 quit; confirm -1 or 0 no / 1 yes
+    int pause_choice_ = 2;
+    int pause_confirm_ = -1;
+    bool pause_controls_ = false;
+    float pause_t_ = 0;
+    UiNode *pause_root_ = nullptr;
+    Result update_pause(const Input &in);
+    void draw_pause();
+    void draw_pause_fallback();
     bool gallery_ = false;
 
     float cam_x_ = 0, cam_y_ = 0;
@@ -249,7 +282,9 @@ private:
     bool group_open(const GroupDef &g) const;   // its own collider is active
     bool piece_open(const GroupDef &g, const PieceDef &p) const;
     bool deps_done(const GroupDef &g) const;
-    bool hit_clothes(float wx, float wy);
+    // Damages the open garment part at (wx, wy); returns its key (piece id, or
+    // 100000 + group id) or -1. A part with the key skip is not hit again.
+    int hit_clothes(float wx, float wy, int skip = -1, int damage = 0);
     void finish_results();
 
     float sx(float local_x) const;

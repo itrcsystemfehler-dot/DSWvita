@@ -98,8 +98,8 @@ Die Stage-Daten liest `dsw_stages.py` aus einem **AssetRipper-Export** des Spiel
    `Stages.bat` erzeugt dabei auch Grafiken, Sounds und `manifest.json` direkt aus dem Export
    (`dsw_ripper_assets.py`). Der UnityPy-Extraktor ist damit nicht mehr nötig.
    Außerdem übernimmt `dsw_menu.py` den Aufbau der Original-Menüs (`stages/menu.json`),
-   den ersten Bildschirm mit der Sprachauswahl (`stages/start.json`), das HUD im Spiel
-   (`stages/hud.json`) und kopiert die
+   den ersten Bildschirm mit der Sprachauswahl (`stages/start.json`), das HUD und das
+   Pause-Menü im Spiel (`stages/hud.json`) und kopiert die
    Schriften des Spiels nach `fonts/`. Dabei tauscht es wie das Spiel die Grafiken anderer
    Skins gegen die des Hauptspiels und übernimmt die Zeichen-Ebenen (Canvas-Sortierung).
 3. `out/ux0` wie beim Extraktor nach `ux0:` kopieren. Danach gibt es
@@ -139,12 +139,15 @@ rechts oder Kreuz wählt es. Oben/unten blättert ohne Animation.
 | □ / ✕ / R halten | schießen (im One-Hand-Modus schießt das Schiff von selbst) |
 | △ / ○ / L | Special: Bombe und Love Letter kosten eine Ladung, Slow Motion und Speed Glitch schalten an und aus und leeren die Leiste, Bouncing Balls kosten 0,4 Leiste |
 | START / R | Intro überspringen (START auch Pause) |
+| Pause-Menü | ↑/↓ wählen, ←/→ SPEED (5–15) und DEADZONE (0–9), ✕ bestätigen, ○ / START weiter |
 | L / R im Stage-Menü | Schwierigkeit (Mouse, Easy, Medium, Hard, Gentleman) |
 | Fotomodus | Stick: umsehen, ✕: Foto, ○: weiter |
 
 Schieß die markierten Kleidungsteile ab. Ein Kleidungsstück fällt, wenn erst seine Teile und
 dann es selbst zerstört sind. Münzen von Gegnern bringen Punkte und laden die Spezialleiste.
-Nach dem Boss gibt es Punkte, Sterne und den Fotomodus. Geschaffte Stages stehen in der Galerie.
+Nach dem Boss gibt es Punkte, Sterne und den Fotomodus. In der Galerie (wie im Original 7 × 2
+Kacheln, R/L oder die ACADEMY-Kachel wechseln zur Academy-Seite) öffnen Mädchen mit 100 %
+Kleidung (ab 97 %) den Fotomodus.
 
 ## Steuerung (levels.json)
 

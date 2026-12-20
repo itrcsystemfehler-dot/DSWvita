@@ -696,9 +696,9 @@ def find_named(nodes, name):
 
 
 def write_hud(export, idx, anims, names, out):
-    """The HUD of the first stage -> hud.json. Every stage scene has the same
-    HUD below Canvas/Objects_Moving/Objects_MovingGroup; the engine fills in
-    score, stars, special bar, clothes and lives."""
+    """The HUD and the pause menu of the first stage -> hud.json. Every stage
+    scene has the same HUD below Canvas/Objects_Moving/Objects_MovingGroup;
+    the engine fills in score, stars, special bar, clothes and lives."""
     p = None
     for dp, dn, fn in os.walk(os.path.join(export, "Assets")):
         for f in fn:
@@ -717,8 +717,11 @@ def write_hud(export, idx, anims, names, out):
     hud = {"format": 1, "scene": os.path.basename(p), "nodes": {},
            "animators": {v["name"]: v for v in dm.controllers.values()}}
     base = "Canvas/Objects_Moving/Objects_MovingGroup/"
-    for name in ("HUD", "BtnSkipIntro"):
-        node = find_node(tree, base + name) or find_named(tree, name)
+    # the pause menu sits in Canvas/Objects_Moving/Events
+    paths = {"HUD": base + "HUD", "BtnSkipIntro": base + "BtnSkipIntro",
+             "Pause_Main": "Canvas/Objects_Moving/Events/Pause_Main"}
+    for name, path in paths.items():
+        node = find_node(tree, path) or find_named(tree, name)
         if node is None:
             print("hud: %s not found" % name, file=sys.stderr)
             continue

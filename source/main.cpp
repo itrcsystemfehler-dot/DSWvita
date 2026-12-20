@@ -58,6 +58,8 @@ struct SaveData {
     int language = 0;     // LanguageManager index chosen on the first screen
     int bike = 0;         // bike chosen last (0..2)
     int special = 0;      // special chosen last (bikes::Special)
+    float speed = 10;     // pause menu SPEED
+    int deadzone = 1;     // pause menu DEADZONE
 
     void load(size_t levels) {
         best.assign(levels, 0);
@@ -78,6 +80,8 @@ struct SaveData {
         language = j["language"].integer(0);
         bike = j["bike"].integer(0);
         special = j["special"].integer(0);
+        speed = std::min(15.0f, std::max(5.0f, static_cast<float>(j["speed"].num(10))));
+        deadzone = std::min(9, std::max(0, j["deadzone"].integer(1)));
         for (int i = 0; i < kRailStages; i++) {
             rail_best[i] = j["rail_best"][i].integer(0);
             rail_stars[i] = j["rail_stars"][i].integer(0);
@@ -102,6 +106,8 @@ struct SaveData {
         j.set("language", Json::from(static_cast<double>(language)));
         j.set("bike", Json::from(static_cast<double>(bike)));
         j.set("special", Json::from(static_cast<double>(special)));
+        j.set("speed", Json::from(static_cast<double>(speed)));
+        j.set("deadzone", Json::from(static_cast<double>(deadzone)));
         Json rb = Json::make_array(), rs = Json::make_array(), rc = Json::make_array(), rl = Json::make_array();
         for (int i = 0; i < kRailStages; i++) {
             rb.push(Json::from(static_cast<double>(rail_best[i])));
@@ -482,6 +488,11 @@ void App::update_playing(float dt) {
     if (playing_rail_) {
         RailGame::Result rr = rail_game_->update(dt, in_);
         if (rr == RailGame::Running) return;
+        if (rail_game_->options().speed != save_.speed || rail_game_->options().deadzone != save_.deadzone) {
+            save_.speed = rail_game_->options().speed;
+            save_.deadzone = rail_game_->options().deadzone;
+            save_.save();
+        }
         if (rr == RailGame::Cleared && stage_) {
             int i = stage_->index;
             if (i >= 0 && i < SaveData::kRailStages) {
@@ -696,10 +707,18 @@ void App::update_original_menu(float dt) {
     switch (a) {
         case OriginalMenu::None: break;
         case OriginalMenu::Quit: quit_ = true; break;
-        case OriginalMenu::Gallery:
-            gallery_index_ = 0;
-            screen_ = Screen::Gallery;
+        case OriginalMenu::Gallery: {
+            // a complete girl from the gallery grid: photo mode without clothes
+            int k = rail_list_index(menu_->chosen_stage());
+            StageDef *st = rail_stage(k);
+            if (!st) break;
+            assets_.unload_level_textures();
+            rail_game_->start(st, save_.difficulty, true);
+            playing_rail_ = true;
+            return_screen_ = Screen::Stages;  // the menu shows the gallery again
+            screen_ = Screen::Playing;
             break;
+        }
         case OriginalMenu::Play: {
             int k = rail_list_index(menu_->chosen_stage());
             StageDef *st = rail_stage(k);
@@ -711,6 +730,8 @@ void App::update_original_menu(float dt) {
             o.special = menu_->chosen_special();
             o.one_hand = menu_->one_hand();
             o.money = menu_->money();
+            o.speed = save_.speed;
+            o.deadzone = save_.deadzone;
             rail_game_->start(st, menu_->chosen_difficulty(), false, o);
             playing_rail_ = true;
             return_screen_ = Screen::Stages;
@@ -777,6 +798,8 @@ void App::update_rail_stages() {
         RailGame::Options o;
         o.bike = save_.bike;
         o.special = save_.special;
+        o.speed = save_.speed;
+        o.deadzone = save_.deadzone;
         rail_game_->start(st, save_.difficulty, false, o);
         playing_rail_ = true;
         return_screen_ = Screen::Stages;
