@@ -150,6 +150,13 @@ private:
         float x, y, vx, vy, delay, age, life, size, rot, spin, gravity;
     };
     std::vector<Boom> booms_;
+    // Special bomb: white flash, a ring of 24 drops grows from the bike in
+    // 1.5 s and blows up every normal enemy it touches (PlayerBomb)
+    float bomb_t_ = -1, bomb_x_ = 0, bomb_y_ = 0;
+    bool bomb_second_clear_ = false;
+    float bomb_radius() const;
+    void update_bomb(float dt);
+    void draw_bomb();
     void burst(float x, float y, bool miniboss);
     void cloth_burst(float x, float y, bool big);
     void update_booms(float dt);
@@ -172,6 +179,9 @@ private:
     bool pause_controls_ = false;
     float pause_t_ = 0;
     UiNode *pause_root_ = nullptr;
+    // Events/Transition_Main: black curtain, READY? and GO! banners
+    UiNode *trans_root_ = nullptr;
+    bool ready_voice_ = false;
     Result update_pause(const Input &in);
     void draw_pause();
     void draw_pause_fallback();
