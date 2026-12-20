@@ -193,28 +193,38 @@ void Assets::start_worker() {
     if (started_) return;
     started_ = true;
 #ifdef __vita__
-    // libpng needs more stack than a default thread has; core 2 is free
-    // (game on core 0, audio on core 1)
-    vita_thread_ = sceKernelCreateThread("dsw_loader", worker_entry, 0x10000100, 0x100000, 0,
-                                         SCE_KERNEL_CPU_MASK_USER_2, nullptr);
-    Assets *self = this;
-    if (vita_thread_ < 0 || sceKernelStartThread(vita_thread_, sizeof self, &self) < 0) {
-        log_printf("loader: cannot start thread (0x%08X)", static_cast<unsigned>(vita_thread_));
-        vita_thread_ = -1;
-        started_ = false;
+    // libpng needs more stack than a default thread has. Core 2 is free (game
+    // on core 0); the second decoder shares core 1 with the audio thread at a
+    // lower priority, so the sound never waits for it.
+    static const int kMask[kWorkers] = {SCE_KERNEL_CPU_MASK_USER_2, SCE_KERNEL_CPU_MASK_USER_1};
+    static const int kPrio[kWorkers] = {0x10000100, 0x10000110};
+    int running = 0;
+    for (int i = 0; i < kWorkers; i++) {
+        vita_thread_[i] = sceKernelCreateThread(i ? "dsw_loader2" : "dsw_loader", worker_entry, kPrio[i], 0x100000, 0,
+                                                kMask[i], nullptr);
+        Assets *self = this;
+        if (vita_thread_[i] < 0 || sceKernelStartThread(vita_thread_[i], sizeof self, &self) < 0) {
+            log_printf("loader: cannot start thread %d (0x%08X)", i, static_cast<unsigned>(vita_thread_[i]));
+            vita_thread_[i] = -1;
+        } else {
+            running++;
+        }
     }
+    if (!running) started_ = false;
 #else
-    thread_ = std::thread([this] { worker(); });
+    for (int i = 0; i < kWorkers; i++) thread_[i] = std::thread([this] { worker(); });
 #endif
 }
 
 void Assets::worker() {
+    // decoded pictures waiting for the main thread plus those being decoded
+    // stay under ~40 MB (the newlib heap is shared with the game); one
+    // picture alone may be bigger
+    constexpr size_t kCap = 40u * 1024 * 1024;
     for (;;) {
         Job j;
         lock_.lock();
-        // at most ~24 MB of decoded pictures wait for the main thread (the
-        // newlib heap is shared with the game)
-        bool stop = stop_, have = !todo_.empty() && done_bytes_ < 24u * 1024 * 1024;
+        bool stop = stop_, have = !todo_.empty();
         if (have) {
             j = std::move(todo_.front());
             todo_.pop_front();
@@ -235,17 +245,30 @@ void Assets::worker() {
             img.format = PNG_FORMAT_RGBA;
             j.w = img.width;
             j.h = img.height;
-            j.bytes = static_cast<size_t>(PNG_IMAGE_SIZE(img));
+            size_t bytes = static_cast<size_t>(PNG_IMAGE_SIZE(img));
+            // wait for room (the main thread takes the finished ones)
+            for (;;) {
+                lock_.lock();
+                size_t used = done_bytes_ + inflight_bytes_;
+                bool room = used == 0 || used + bytes <= kCap;
+                if (room || stop_) inflight_bytes_ += bytes;
+                bool quit = stop_;
+                lock_.unlock();
+                if (room || quit) break;
+                nap();
+            }
+            j.bytes = bytes;
             // out of memory: the main thread loads it the normal way
             j.rgba = static_cast<unsigned char *>(std::malloc(j.bytes));
             if (j.rgba && !png_image_finish_read(&img, nullptr, j.rgba, 0, nullptr)) {
                 std::free(j.rgba);
                 j.rgba = nullptr;
             }
-            if (!j.rgba) j.bytes = 0;
         }
         png_image_free(&img);
         lock_.lock();
+        inflight_bytes_ -= j.bytes;
+        if (!j.rgba) j.bytes = 0;
         done_bytes_ += j.bytes;
         done_.push_back(std::move(j));
         lock_.unlock();
@@ -257,12 +280,14 @@ Assets::~Assets() {
     stop_ = true;
     lock_.unlock();
 #ifdef __vita__
-    if (vita_thread_ >= 0) {
+    for (int i = 0; i < kWorkers; i++) {
+        if (vita_thread_[i] < 0) continue;
         SceUInt timeout = 1000000;
-        sceKernelWaitThreadEnd(vita_thread_, nullptr, &timeout);
+        sceKernelWaitThreadEnd(vita_thread_[i], nullptr, &timeout);
     }
 #else
-    if (thread_.joinable()) thread_.join();
+    for (int i = 0; i < kWorkers; i++)
+        if (thread_[i].joinable()) thread_[i].join();
 #endif
 }
 

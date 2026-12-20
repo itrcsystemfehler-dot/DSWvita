@@ -187,7 +187,7 @@ private:
     void perf(SceUInt64 start, SceUInt64 t_update, SceUInt64 t_draw);
     void pace();
     void watch_pace(SceUInt64 start, SceUInt64 end);
-    bool pace30_ = false;
+    bool pace30_ = true;
     int last_vcount_ = 0, pace_frames_ = 0, pace_slow_ = 0, pace_skip_ = 0;
     SceUInt64 pace_prev_ = 0;
     Screen pace_screen_ = Screen::Title;
@@ -338,6 +338,8 @@ void App::perf(SceUInt64 start, SceUInt64 t_update, SceUInt64 t_draw) {
 // between 60 and 30 frames per second, and that looks jerky. When that
 // happens often, frames are shown at an even 30 per second (every second
 // refresh) until the screen changes (menu, stage).
+constexpr bool kAlways30 = true;
+
 void App::pace() {
     if (pace30_) {
         int target = last_vcount_ + 2;
@@ -348,6 +350,13 @@ void App::pace() {
 }
 
 void App::watch_pace(SceUInt64 start, SceUInt64 end) {
+    if (kAlways30) {
+        // the target is an even 30 frames per second everywhere
+        pace30_ = true;
+        (void)start;
+        (void)end;
+        return;
+    }
     if (screen_ != pace_screen_) {
         pace_screen_ = screen_;
         if (pace30_) log_printf("pace: back to 60 fps");

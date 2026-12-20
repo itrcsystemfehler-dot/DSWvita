@@ -387,6 +387,10 @@ void RailGame::enter(Phase p) {
             py_ = trans_root_ ? -2.5f : -4.5f;
             invuln_ = 1.7f;
             if (trans_root_) {
+                // the intro skipped before the curtain was through: GoTransition
+                // does not touch the curtain, so it would stay where it stopped
+                if (UiNode *c = trans_root_->find("TransitionReady")) c->on = false;
+                if (UiNode *c = trans_root_->find("TRANSITION")) c->on = false;
                 hud_->trigger(trans_root_, "goGo");  // GO! banner with its flash
                 play("VoiceGo");
             }
@@ -663,13 +667,18 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
                          in.down(SCE_CTRL_RTRIGGER));
         update_specials(dt);
         update_helpers(dt, shooting);
-        update_shots(dt);
+        // at 30 fps a shot flies 1.1 units a frame: two half steps keep it
+        // from jumping over small enemies and garments
+        int steps = dt > 1.0f / 45 ? 2 : 1;
+        for (int k = 0; k < steps; k++) {
+            update_shots(dt / steps);
+            update_helper_shots(dt / steps);
+        }
         update_balls(dt);
-        update_helper_shots(dt);
         spawn_minibosses();
         update_enemies(dt);
         update_items(dt);
-        update_bullets(dt);
+        for (int k = 0; k < steps; k++) update_bullets(dt / steps);
         update_coins(dt);
     }
     update_sparks(dt);
@@ -960,9 +969,18 @@ void RailGame::update_shots(float dt) {
             }
             if (hit) break;
         }
-        // every garment hit costs a beam; the rest flies on through the clothes
-        if (!gone && hit_clothes(s.x + cam_x_, s.y + cam_y_, -1, kClothDamage[s.kind]) >= 0 && --s.beams <= 0)
-            gone = true;
+        // the shot pierces the clothes: each garment it crosses takes one
+        // hit, and the shot flies on to the enemies behind it
+        if (!gone) {
+            int id = hit_clothes(s.x + cam_x_, s.y + cam_y_, s.cloth_hit, s.ncloth, kClothDamage[s.kind]);
+            if (id >= 0) {
+                if (s.ncloth < 6) {
+                    s.cloth_hit[s.ncloth++] = id;
+                } else {
+                    s.cloth_hit[5] = id;
+                }
+            }
+        }
         if (gone) {
             shots_[i] = shots_.back();
             shots_.pop_back();
@@ -993,11 +1011,27 @@ bool RailGame::group_open(const GroupDef &g) const {
 }
 
 int RailGame::hit_clothes(float x, float y, int skip, int damage) {
+    // the old meaning of skip: that garment, when it is the first, is not hit again
+    for (const GroupDef &g : st_->groups) {
+        for (const PieceDef &p : g.pieces)
+            if (piece_open(g, p) && p.col.contains(x, y)) return p.id == skip ? skip : hit_clothes(x, y, nullptr, 0, damage);
+        if (group_open(g) && g.col.contains(x, y))
+            return 100000 + g.id == skip ? skip : hit_clothes(x, y, nullptr, 0, damage);
+    }
+    return -1;
+}
+
+int RailGame::hit_clothes(float x, float y, const int *skip, int nskip, int damage) {
     if (damage <= 0) damage = CLOTH_DAMAGE;
+    auto skipped = [&](int id) {
+        for (int k = 0; k < nskip; k++)
+            if (skip[k] == id) return true;
+        return false;
+    };
     for (const GroupDef &g : st_->groups) {
         for (const PieceDef &p : g.pieces) {
             if (!piece_open(g, p) || !p.col.contains(x, y)) continue;
-            if (p.id == skip) return skip;
+            if (skipped(p.id)) continue;
             PartRt &r = pieces_[p.id];
             r.hp -= damage;
             r.seen = true;
@@ -1013,7 +1047,7 @@ int RailGame::hit_clothes(float x, float y, int skip, int damage) {
             return p.id;
         }
         if (group_open(g) && g.col.contains(x, y)) {
-            if (100000 + g.id == skip) return skip;
+            if (skipped(100000 + g.id)) continue;
             PartRt &r = groups_[g.id];
             r.hp -= damage;
             r.seen = true;

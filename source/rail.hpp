@@ -116,7 +116,10 @@ private:
         int kind;  // bike
         float age;
         const void *last_hit;  // magnetic shots fly on through an enemy
-        int last_cloth;        // shots fly on through the clothes and hit each part once
+        int last_cloth;        // unused (kept for the brace initialisers)
+        // shots pierce the clothes: every garment they cross is hit once
+        int cloth_hit[6] = {};
+        int ncloth = 0;
         // magnetic shot: enemies that entered its circle, and their pushes
         const void *seen[8] = {};
         int nseen = 0;
@@ -311,7 +314,10 @@ private:
     bool deps_done(const GroupDef &g) const;
     // Damages the open garment part at (wx, wy); returns its key (piece id, or
     // 100000 + group id) or -1. A part with the key skip is not hit again.
+    // Damages the first open garment at the point; returns its id (pieces
+    // 0.., groups 100000+) or -1. Ids in skip[0..nskip) are passed over.
     int hit_clothes(float wx, float wy, int skip = -1, int damage = 0);
+    int hit_clothes(float wx, float wy, const int *skip, int nskip, int damage);
     void finish_results();
 
     float sx(float local_x) const;
