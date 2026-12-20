@@ -112,6 +112,7 @@ private:
         int kind;  // bike
         float age;
         const void *last_hit;  // magnetic shots fly on through an enemy
+        int last_cloth;        // shots fly on through the clothes and hit each part once
     };
     struct Ball {
         float x, y, vx, vy, age, hit_cd;
@@ -249,7 +250,9 @@ private:
     bool group_open(const GroupDef &g) const;   // its own collider is active
     bool piece_open(const GroupDef &g, const PieceDef &p) const;
     bool deps_done(const GroupDef &g) const;
-    bool hit_clothes(float wx, float wy);
+    // Damages the open garment part at (wx, wy); returns its key (piece id, or
+    // 100000 + group id) or -1. A part with the key skip is not hit again.
+    int hit_clothes(float wx, float wy, int skip = -1, int damage = 0);
     void finish_results();
 
     float sx(float local_x) const;

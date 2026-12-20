@@ -23,6 +23,7 @@ constexpr int CLOTH_DAMAGE = 5;                   // DamageManager 1000 / 1000 *
 // DamageManager values of the bikes' shots: focus, spread, magnetic
 constexpr int kShotDamage[3] = {1500, 1000, 1200};
 constexpr int BALL_DAMAGE = 10000;
+constexpr int kClothDamage[3] = {7, 5, 6};  // per hit on a garment, by bike
 constexpr float UNIT_SCALE = 1.11034f;  // bulletspeed / UNIT_SCALE = canvas units per second
 constexpr float ITEM_GRAVITY = 0.05f * 9.81f / UNIT_SCALE;  // Rigidbody2D gravityScale 0.05
 constexpr float CAMERA_TRIGGER = 0.6f;  // half size of the camera's trigger box
@@ -582,14 +583,14 @@ void RailGame::update_player(float dt, const Input &in) {
                 for (int k = -2; k <= 2; k++) {
                     float ang = k * 5 * DEG;
                     shots_.push_back({px_ + k * 0.2f, y, std::sin(ang) * BULLET_SPEED, std::cos(ang) * BULLET_SPEED, 1, 1,
-                                      0, nullptr});
+                                      0, nullptr, -1});
                 }
                 break;
             case 2:
-                shots_.push_back({px_, y, 0, BULLET_SPEED * 15 / 18, 3, 2, 0, nullptr});
+                shots_.push_back({px_, y, 0, BULLET_SPEED * 15 / 18, 3, 2, 0, nullptr, -1});
                 break;
             default:
-                shots_.push_back({px_, y, 0, BULLET_SPEED, 3, 0, 0, nullptr});
+                shots_.push_back({px_, y, 0, BULLET_SPEED, 3, 0, 0, nullptr, -1});
                 break;
         }
     }
@@ -786,8 +787,9 @@ void RailGame::update_shots(float dt) {
             }
             if (hit) break;
         }
-        // every garment hit costs a beam
-        if (!gone && hit_clothes(s.x + cam_x_, s.y + cam_y_) && --s.beams <= 0) gone = true;
+        // every garment hit costs a beam; the rest flies on through the clothes
+        if (!gone && hit_clothes(s.x + cam_x_, s.y + cam_y_, -1, kClothDamage[s.kind]) >= 0 && --s.beams <= 0)
+            gone = true;
         if (gone) {
             shots_[i] = shots_.back();
             shots_.pop_back();
@@ -817,12 +819,14 @@ bool RailGame::group_open(const GroupDef &g) const {
     return deps_done(g);
 }
 
-bool RailGame::hit_clothes(float x, float y) {
+int RailGame::hit_clothes(float x, float y, int skip, int damage) {
+    if (damage <= 0) damage = CLOTH_DAMAGE;
     for (const GroupDef &g : st_->groups) {
         for (const PieceDef &p : g.pieces) {
             if (!piece_open(g, p) || !p.col.contains(x, y)) continue;
+            if (p.id == skip) return skip;
             PartRt &r = pieces_[p.id];
-            r.hp -= CLOTH_DAMAGE;
+            r.hp -= damage;
             r.flash = 0.04f;
             groups_[g.id].flash = 0.04f;
             if (r.hp <= 0) {
@@ -831,11 +835,12 @@ bool RailGame::hit_clothes(float x, float y) {
                 explode(x - cam_x_, y - cam_y_, 0.6f, RGBA8(255, 230, 240, 255));
                 play("SmallExplosion", 0.5f);
             }
-            return true;
+            return p.id;
         }
         if (group_open(g) && g.col.contains(x, y)) {
+            if (100000 + g.id == skip) return skip;
             PartRt &r = groups_[g.id];
-            r.hp -= CLOTH_DAMAGE;
+            r.hp -= damage;
             r.flash = 0.04f;
             if (r.hp <= 0) {
                 r.alive = false;
@@ -851,10 +856,10 @@ bool RailGame::hit_clothes(float x, float y) {
                     dead_timer_ = 1.5f;
                 }
             }
-            return true;
+            return 100000 + g.id;
         }
     }
-    return false;
+    return -1;
 }
 
 bool RailGame::unit_local(const EnemyRt &e, const UnitRt &u, float &x, float &y) const {
@@ -1359,7 +1364,7 @@ void RailGame::update_helper_shots(float dt) {
                 shake_ = std::max(shake_, 0.2f);
             }
         }
-        if (!gone && a.hits_cloth && hit_clothes(s.x + cam_x_, s.y + cam_y_)) gone = true;
+        if (!gone && a.hits_cloth && hit_clothes(s.x + cam_x_, s.y + cam_y_) >= 0) gone = true;
         if (gone) {
             helper_shots_[i] = helper_shots_.back();
             helper_shots_.pop_back();
@@ -1662,6 +1667,7 @@ void RailGame::setup_hud() {
     if (UiNode *n = hud_node("Gui_PlayerHD_Main/TopBar/TopBarMiddle")) {
         n->has_image = tex("FRONT") != nullptr;
         n->sprite = "FRONT";
+        n->uv_x = n->uv_y = 0;  // the menu's scrolling prism, not wanted here
     }
     if (hud_skip_) hud_skip_->on = true;
     for (UiNode *n : {hud_root_, hud_skip_})
@@ -1694,6 +1700,15 @@ void RailGame::draw_original_hud() {
     if (UiNode *n = hud_node(M + "SpecialReady/Tutorial_Special"))
         n->on = (charges_ > 0 || ready_t_ > 0) && std::fmod(time_, 0.5f) < 0.25f;
     if (UiNode *n = hud_node("SpecialGlitch")) n->on = glitch_on_;
+    // prismatic diamond: a slowly turning rainbow over its grey picture
+    if (UiNode *n = hud_node(M + "TopBar/TopBarMiddle")) {
+        float h = std::fmod(time_ * 0.25f, 1.0f) * 6;
+        int i = static_cast<int>(h);
+        float f = h - i;
+        float rgb[6][3] = {{1, f, 0}, {1 - f, 1, 0}, {0, 1, f}, {0, 1 - f, 1}, {f, 0, 1}, {1, 0, 1 - f}};
+        auto c = [&](int k) { return static_cast<int>(150 + 105 * rgb[i % 6][k]); };
+        n->tint = RGBA8(c(0), c(1), c(2), 255);
+    }
     UiNode *boss = hud_node("EnemyHud");
     if (boss) boss->on = false;
     if (boss && phase_ == Boss && boss_enemy_ >= 0) {
