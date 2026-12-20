@@ -1,5 +1,7 @@
 #include "stage.hpp"
 
+#include <cstring>
+
 #include <algorithm>
 #include <set>
 #include <cmath>
@@ -501,11 +503,28 @@ bool GameData::load(const std::string &dir, std::string &error) {
             x.hits_cloth = pb["fields"]["collideOnGirlCloth"].integer(0) != 0;
             x.col_w = f(pb["collider"]["size"][0], x.col_w);
             x.col_h = f(pb["collider"]["size"][1], x.col_h);
+            // The shots carry one picture per game mode (Default, Fantasy,
+            // Nekomimi, World); the others switch themselves off in the main
+            // game (OnEnableCheckIfRightGame). The machine gun has no picture
+            // of its own there, only its trail line.
+            auto ends = [](const std::string &n, const char *tail) {
+                size_t k = std::strlen(tail);
+                return n.size() >= k && n.compare(n.size() - k, k, tail) == 0;
+            };
             const Json *pick = nullptr;
             for (const Json &d : pb["draw"].items()) {
-                if (d["sprite"].str().empty() || d["name"].str().find("Trail") != std::string::npos) continue;
                 const std::string &n = d["name"].str();
-                if (!pick || (n.size() >= 8 && n.compare(n.size() - 8, 8, "_Default") == 0)) pick = &d;
+                if (d["sprite"].str().empty()) continue;
+                if (n.find("Trail") != std::string::npos) {
+                    x.trail_sprite = d["sprite"].str();
+                    x.trail_w = f(d["size"][0], 0);
+                    x.trail_h = f(d["size"][1], 0);
+                    x.trail_rot = f(d["rot"], 0);
+                    x.trail_color = json_color(d["color"]);
+                    continue;
+                }
+                if (ends(n, "_Fantasy") || ends(n, "_Nekomimi") || ends(n, "_World")) continue;
+                if (!pick || ends(n, "_Default")) pick = &d;
             }
             if (pick) {
                 x.bullet_sprite = (*pick)["sprite"].str();

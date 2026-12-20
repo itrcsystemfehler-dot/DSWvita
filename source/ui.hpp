@@ -180,10 +180,10 @@ public:
         return button && (button->bscale_x > 0 || !button->bsprite.empty() || !button->bcolor.empty());
     }
 
-    // Loads every picture the tree below root can show (its sprites, frame
-    // lists, selected looks) and those of all animation clips, so that none
-    // is read from the memory card in the middle of a stage. Returns the
-    // number of pictures that are loaded.
+    // Requests (Assets::request, background loading) every picture the tree
+    // below root can show (its sprites, frame lists, selected looks) and
+    // those of all animation clips, so that none is read from the memory card
+    // in the middle of a stage. Returns the number of pictures requested.
     int preload(UiNode *root, bool with_clips);
 
     // Canvas position of a node's centre (world units) and the inverse for

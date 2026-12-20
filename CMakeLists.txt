@@ -50,6 +50,7 @@ target_link_libraries(${PROJECT_NAME}
     vorbis
     ogg
     png
+    pthread
     jpeg
     z
     m

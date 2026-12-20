@@ -1,9 +1,15 @@
 // Loads textures/sounds that the extractor put into ux0:data/DeepSpaceWaifu/
 #pragma once
 
+#include <condition_variable>
+#include <deque>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <vita2d.h>
 
@@ -35,6 +41,17 @@ public:
     std::string sound_path(const std::string &name) const;
     std::string music_path(const std::string &name) const;
 
+    // Background loading: request() decodes the picture on a worker thread
+    // while the game keeps drawing (loading screens stay animated). poll()
+    // takes the finished ones; texture() of a requested picture waits for it,
+    // so a picture never shows up late.
+    void request(const std::string &name);
+    void poll();
+    bool busy();
+    int requested_total() const { return requested_total_; }
+    int requested_done() const { return requested_done_; }
+    ~Assets();
+
     // Frees every texture except those listed as persistent (UI, player ship).
     void unload_level_textures();
     void mark_persistent(const std::string &name);
@@ -48,4 +65,20 @@ private:
     std::unordered_map<std::string, const Texture *> resolved_;  // find_texture() results
     std::map<std::string, bool> persistent_;
     std::map<std::string, bool> failed_;
+
+    std::string texture_path(const std::string &name);
+    void store(const std::string &name, vita2d_texture *tex);
+    void worker();
+    struct Job {
+        std::string name, path;
+        vita2d_texture *tex = nullptr;
+    };
+    std::mutex lock_;
+    std::condition_variable wake_;
+    std::deque<Job> todo_;
+    std::vector<Job> done_;
+    std::set<std::string> pending_;  // requested, not yet in cache_ (main thread only)
+    std::thread thread_;
+    bool stop_ = false;
+    int requested_total_ = 0, requested_done_ = 0;
 };

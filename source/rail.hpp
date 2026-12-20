@@ -117,6 +117,11 @@ private:
         float age;
         const void *last_hit;  // magnetic shots fly on through an enemy
         int last_cloth;        // shots fly on through the clothes and hit each part once
+        // magnetic shot: enemies that entered its circle, and their pushes
+        const void *seen[8] = {};
+        int nseen = 0;
+        float push_t[4] = {};
+        float push_dir[4] = {};
     };
     struct Ball {
         float x, y, vx, vy, age, hit_cd;
@@ -172,6 +177,9 @@ private:
     float phase_time_ = 0;
     float time_ = 0;
     bool paused_ = false;
+    bool loading_ = false;  // pictures still decoding in the background (loading screen)
+    float loading_t_ = 0;
+    void draw_loading();
     // pause menu (Pause_Main of hud.json): 0 speed, 1 deadzone, 2 resume,
     // 3 restart, 4 controls, 5 quit; confirm -1 or 0 no / 1 yes
     int pause_choice_ = 2;

@@ -16,6 +16,8 @@ constexpr float kSplashLoading = 2.0f;
 // Flag buttons in screen order (top row, then bottom row) and the language
 // each one selects in the original's LanguageManager.
 const char *kButtons[6] = {"Btn_USA", "Btn_Japan", "Btn_China", "Btn_Russia", "Btn_Korean", "Btn_BR"};
+// each flag has its own sound when it is selected (the eagle for English)
+const char *kFlagSound[6] = {"FlagSelect_USASound", "FlagSelect_JapanSound", "China", "Russia", "Korean", "Brazil"};
 const int kLanguage[6] = {0, 1, 3, 2, 5, 4};
 const float kSpreadX = 1.33f, kSpreadY = 1.22f, kShiftY = 0.14f;
 
@@ -50,6 +52,14 @@ bool LanguageScreen::load(std::string &error) {
         b->py = b->py * kSpreadY + kShiftY;
     }
     for (const char *k : {"MenuSelected", "MenuPressed", "DeepSpaceWaifu"}) play(std::string("~") + k);
+    for (const char *k : kFlagSound) play(std::string("~") + k);
+    // The flags and the intro (its TV film is a long row of pictures) are
+    // decoded in the background during the splash and the language choice,
+    // so the intro does not stop to load its frames.
+    assets_.find_texture("splash_bg");  // shown first, so not in the queue
+    assets_.request("intro_room");
+    ui_.preload(select_, false);
+    ui_.preload(intro_, true);
     return true;
 }
 
@@ -71,6 +81,8 @@ void LanguageScreen::play(const std::string &name) {
         if (clip != data_.sound_clips.end() && !clip->second.empty()) {
             std::string path = assets_.sound_path(safe_name(clip->second));
             if (!path.empty()) handle = audio::load_sound(path);
+        } else if (!assets_.sound_path(keyword).empty()) {
+            handle = audio::load_sound(assets_.sound_path(keyword));  // a sound file by its own name
         }
         it = sounds_.emplace(keyword, handle).first;
     }
@@ -91,7 +103,10 @@ bool LanguageScreen::update(float dt, const Input &in) {
     if (phase_ == Splash) {
         // the original's splash: the title logo for 2 s, then "loading" for 2 s
         bool skip = time_ > 0.5f && (in.confirm() || in.cancel() || in.hit(SCE_CTRL_START) || in.touch_started);
-        if (skip || time_ > kSplashLogo + kSplashLoading) {
+        // after the two logos the background stays until the intro's
+        // pictures are decoded (as the original waits for its first scene)
+        bool ready = time_ > kSplashLogo + kSplashLoading && (!assets_.busy() || time_ > 20.0f);
+        if (skip || ready) {
             phase_ = Choose;
             time_ = 0;
         }
@@ -115,7 +130,7 @@ bool LanguageScreen::update(float dt, const Input &in) {
                 }
             }
         }
-        if (choice_ != before) play("MenuSelected");
+        if (choice_ != before) play(kFlagSound[choice_]);
         float pulse = 0.7f * (1.0f + 0.07f * (0.5f + 0.5f * std::sin(time_ * 6.0f)));
         for (int i = 0; i < 6; i++) {
             if (!buttons_[i]) continue;
@@ -137,6 +152,13 @@ bool LanguageScreen::update(float dt, const Input &in) {
             room_ = assets_.find_texture("intro_room");
             bg_black_ = intro_->find("TransitionWave/BG_Black");
             wave_ = intro_->find("TransitionWave/TRANSITION");
+            // The wave is in the sorting layer "Loading", in front of the TV
+            // picture and the white flash ("Default", orders 1 and 4), below
+            // the logo band (Loading, 20).
+            if (wave_) {
+                wave_->sorted = true;
+                wave_->sort_order = 10;
+            }
             if (UiNode *img = intro_->find("TransitionWave/img_INTRO")) {
                 float x, y, w, h;
                 if (ui_.screen_rect(img, 0, 0, x, y, w, h) && w > 1 && h > 1) {
@@ -180,9 +202,14 @@ void LanguageScreen::place_wave() {
 }
 
 void LanguageScreen::draw_splash() {
-    // Unity's start screen: dark grey without the Unity logo (SPLASH_MainGame
-    // is the boss warning picture, not part of it)
-    draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(13, 13, 13, 255));
+    // Unity's start screen: behind the logos the picture 13_the_waifu_loading,
+    // blurred and darkened (made on the PC: gfx/extra/splash_bg.png)
+    const Texture *bg = assets_.find_texture("splash_bg");
+    if (bg) {
+        draw::cover(bg, 0, 0, SCREEN_W, SCREEN_H);
+    } else {
+        draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(13, 13, 13, 255));
+    }
     bool logo = time_ < kSplashLogo;
     float t = logo ? time_ : time_ - kSplashLogo, len = logo ? kSplashLogo : kSplashLoading;
     float a = std::min(1.0f, std::min(t / 0.4f, (len - t) / 0.4f));

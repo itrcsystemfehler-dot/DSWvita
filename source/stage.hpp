@@ -209,6 +209,10 @@ struct GameData {
         std::string bullet_sprite;
         float bullet_w = 0.3f, bullet_h = 0.6f, bullet_rot = 0;
         unsigned bullet_color = 0xFFFFFFFF;
+        // the rocket's smoke trail (MissileTrailHD), drawn behind the shot
+        std::string trail_sprite;
+        float trail_w = 0, trail_h = 0, trail_rot = 0;
+        unsigned trail_color = 0xFFFFFFFF;
         float bullet_speed = 30;
         float col_w = 0.3f, col_h = 0.4f;
         int damage = 1000;  // DamageManager value of the bullet

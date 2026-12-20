@@ -325,7 +325,10 @@ void RailGame::preload() {
                 for (const auto &k : kv.second.sprites) add(k.second);
     for (const PowerUpDef &p : st_->powerups) add(p.sprite);
     add("SHOOT_3_66e724");  // the bomb's ring
-    for (const GameData::Assistant &a : data_.assistants) add(a.bullet_sprite);
+    for (const GameData::Assistant &a : data_.assistants) {
+        add(a.bullet_sprite);
+        add(a.trail_sprite);
+    }
     for (const auto *list : {&data_.ship_idle, &data_.ship_left, &data_.ship_right, &data_.ship_down, &data_.enemy_bullet_frames})
         for (const std::string &s : *list) add(s);
     for (const char *s : {"Explosion2", "sprite_toonGlow_a", "particles", "mira", "star_1_3", "star_2_4", "star_3_4",
@@ -335,9 +338,12 @@ void RailGame::preload() {
     for (const std::string &s : {data_.bullet_sprite, data_.enemy_bullet_sprite, data_.coin_sprite, data_.reticle_sprite,
                                  data_.star_empty, data_.star_full, data_.special_bar, diff_.icon})
         add(s);
+    // decoded in the background while the loading screen is shown
     int loaded = 0;
-    for (const std::string &s : names)
-        if (tex(s)) loaded++;
+    for (const std::string &s : names) {
+        assets_.request(s);
+        loaded++;
+    }
     // the HUD, READY?/GO!, pause menu and their animations
     int ui = 0;
     if (hud_) {
@@ -348,8 +354,10 @@ void RailGame::preload() {
         }
     }
     if (warn_ui_) ui += warn_ui_->preload(warn_root_, true);
-    log_printf("stage %d: %d of %u images preloaded, %d HUD images", st_->index, loaded,
+    log_printf("stage %d: %d of %u images requested, %d HUD images", st_->index, loaded,
                static_cast<unsigned>(names.size()), ui);
+    loading_ = assets_.busy();
+    loading_t_ = 0;
 }
 
 void RailGame::enter(Phase p) {
@@ -542,6 +550,13 @@ void RailGame::update_warning(float dt, const Input &in) {
 
 RailGame::Result RailGame::update(float dt, const Input &in) {
     if (!st_) return Quit;
+    if (loading_) {
+        loading_t_ += dt;
+        if (assets_.busy()) return Running;
+        loading_ = false;
+        log_printf("stage %d: pictures loaded in %.1f s", st_->index, loading_t_);
+        phase_time_ = 0;
+    }
     if (paused_) {
         pause_t_ += dt;
         if (pause_root_) {
@@ -881,16 +896,37 @@ void RailGame::update_shots(float dt) {
     for (size_t i = 0; i < shots_.size();) {
         Shot &s = shots_[i];
         s.age += dt;
-        if (s.kind == 2 && s.age > 0.08f && s.age < 0.38f) {
-            // magnetic: pulled sideways by each enemy inside its circle
+        if (s.kind == 2 && s.age > 0.08f) {
+            // magnetic: a circle (radius 3) around the shot, live from 0.08 s.
+            // Every enemy that comes into it pushes the shot towards its side
+            // for 0.3 s (+0.03 of its x direction per 50 Hz step); the shot
+            // then flies on at that slant, it does not follow the enemy.
+            constexpr float kRadius = 3.0f / UNIT_SCALE;
+            const float kAccel = 0.03f * 50.0f * s.vy;  // x direction grows, the speed is the forward one
             for (EnemyRt &e : enemies_) {
                 if (e.state != 2) continue;
                 for (UnitRt &r : e.units) {
                     float ux, uy;
                     if (!r.alive || !unit_local(e, r, ux, uy)) continue;
                     float dx = ux - s.x, dy = uy - s.y;
-                    if (dx * dx + dy * dy < 2.5f * 2.5f) s.x += (dx > 0 ? 1 : -1) * 1.8f * dt;
+                    if (dx * dx + dy * dy > kRadius * kRadius) continue;
+                    bool known = false;
+                    for (int k = 0; k < s.nseen; k++) known = known || s.seen[k] == &r;
+                    if (known || s.nseen >= 8) continue;
+                    s.seen[s.nseen++] = &r;
+                    for (int k = 0; k < 4; k++)
+                        if (s.push_t[k] <= 0) {
+                            s.push_t[k] = 0.3f;
+                            s.push_dir[k] = dx > 0 ? 1.0f : -1.0f;
+                            break;
+                        }
                 }
+            }
+            for (int k = 0; k < 4; k++) {
+                if (s.push_t[k] <= 0) continue;
+                float step = std::min(dt, s.push_t[k]);
+                s.vx += s.push_dir[k] * kAccel * step;
+                s.push_t[k] -= dt;
             }
         }
         s.x += s.vx * dt;
@@ -1682,8 +1718,32 @@ float RailGame::sy(float ly) const {
     return SCREEN_H / 2.0f - ly * PX + shake;
 }
 
+// The original's "LOADING... PLEASE WAIT :)" while the stage's pictures are
+// decoded; it pulses so that the Vita does not look frozen.
+void RailGame::draw_loading() {
+    draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(13, 13, 13, 255));
+    const Texture *pic = tex("loading");
+    float a = 0.75f + 0.25f * std::sin(loading_t_ * 4.0f);
+    if (pic) {
+        float w = pic->w * SCREEN_W / 1920.0f * 1.4f, h = pic->h * SCREEN_W / 1920.0f * 1.4f;
+        draw::fit(pic, (SCREEN_W - w) / 2, (SCREEN_H - h) / 2, w, h, RGBA8(255, 255, 255, static_cast<int>(255 * a)));
+    } else {
+        draw::text(SCREEN_W / 2, SCREEN_H / 2, C_WHITE, 1.4f, "LOADING...", 1);
+    }
+    int total = assets_.requested_total(), done = assets_.requested_done();
+    if (total > 0) {
+        float f = static_cast<float>(done) / total;
+        draw::rect(SCREEN_W / 2 - 150, SCREEN_H - 70, 300, 4, RGBA8(60, 60, 60, 255));
+        draw::rect(SCREEN_W / 2 - 150, SCREEN_H - 70, 300 * f, 4, RGBA8(255, 60, 120, 255));
+    }
+}
+
 void RailGame::draw() {
     if (!st_) return;
+    if (loading_) {
+        draw_loading();
+        return;
+    }
     draw_background();
     draw_girl();
     if (phase_ != Photo && phase_ != Results) {
@@ -1865,10 +1925,19 @@ void RailGame::draw_player() {
     for (const HelperShot &s : helper_shots_) {
         const GameData::Assistant &a = *s.as;
         float x = sx(s.x), y = sy(s.y);
-        if (tex(a.bullet_sprite)) {
+        if (!a.trail_sprite.empty() && tex(a.trail_sprite)) {
+            // the smoke trail hangs behind the rocket
+            float len = std::sqrt(s.vx * s.vx + s.vy * s.vy);
+            float bx = len > 0 ? -s.vx / len : 0, by = len > 0 ? -s.vy / len : -1;
+            float back = std::max(a.trail_w, a.trail_h) * 0.5f;
+            sprite(a.trail_sprite, sx(s.x + bx * back), sy(s.y + by * back), a.trail_w * PX, a.trail_h * PX,
+                   a.trail_rot + s.rot, a.trail_color);
+        }
+        if (!a.bullet_sprite.empty() && tex(a.bullet_sprite)) {
             sprite(a.bullet_sprite, x, y, a.bullet_w * PX, a.bullet_h * PX, a.bullet_rot + s.rot, a.bullet_color);
         } else {
-            draw::rect(x - 3, y - 8, 6, 16, a.text_color);
+            // the machine gun's shot is only its trail: a thin bright line
+            draw::rect(x - 1.5f, y - 12, 3, 24, with_alpha(a.text_color, 0.9f));
         }
     }
     const Texture *shot_tex = tex(shot_sprite_);
@@ -1884,9 +1953,13 @@ void RailGame::draw_player() {
             float rot = std::atan2(s.vy, s.vx) / DEG;
             sprite(shot_sprite_, x, y, 0.25f * k * PX * 2, 0.15f * k * PX * 2, rot, C_WHITE);
         } else if (s.kind == 2) {
-            static const float kOff[3] = {0, -0.3f, 0.3f};
+            // three parallel beams of SHOOT_111 (turned by -90 degrees, the
+            // outer ones 0.8 wide), tilted along the flight
+            static const float kOff[3] = {0, -0.31f, 0.3f};
+            float rot = std::atan2(s.vy, s.vx) / DEG - 180;
             for (int b = 0; b < s.beams; b++)
-                sprite(shot_sprite_, x + kOff[b] * PX, y, 0.333f * PX, 0.333f * PX, time_ * 720 + b * 40, C_WHITE);
+                sprite(shot_sprite_, x + kOff[b] * PX, y, (b == 0 ? 1.0f : 0.8f) * 0.333f * PX, 0.333f * PX, rot,
+                       C_WHITE);
         } else {
             static const float kOff[3] = {0, -0.31f, 0.3f};
             for (int b = 0; b < s.beams; b++) {

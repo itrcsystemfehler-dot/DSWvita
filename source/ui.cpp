@@ -366,8 +366,15 @@ int Ui::preload(UiNode *root, bool with_clips) {
             for (const auto &tr : c.second.tracks)
                 for (const auto &k : tr.sprites) names.insert(k.second);
     int loaded = 0;
-    for (const std::string &s : names)
-        if (!s.empty() && tex(s)) loaded++;
+    for (const std::string &s : names) {
+        if (s.empty()) continue;
+        // Lens1..3: see tex()
+        if (s.size() == 5 && s.compare(0, 4, "Lens") == 0 && s[4] >= '1' && s[4] <= '3')
+            assets_.request(std::string("FUNDO_LENS_FLARE_") + s[4]);
+        else
+            assets_.request(s);
+        loaded++;
+    }
     return loaded;
 }
 
