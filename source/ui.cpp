@@ -352,6 +352,10 @@ UiNode *Ui::find(const std::string &path) {
 }
 
 const Texture *Ui::tex(const std::string &name) {
+    // Lens1..3 are the lens flare materials (Particles/Additive) of the
+    // intro: their texture is FUNDO_LENS_FLARE_N
+    if (name.size() == 5 && name.compare(0, 4, "Lens") == 0 && name[4] >= '1' && name[4] <= '3')
+        return assets_.find_texture(std::string("FUNDO_LENS_FLARE_") + name[4]);
     return assets_.find_texture(name);
 }
 
@@ -447,7 +451,9 @@ void Ui::draw_rec(UiNode *n, const Xf &xf, float vx, float vy) {
 
     // a Mask shows its own graphic only when menu.json kept its sprite
     if (visible && n->has_image && (!n->mask || !n->sprite.empty())) {
-        unsigned col = with_alpha(mul_color(n->color, n->tint), xf.alpha);
+        // additive lens flare (tint 0.5): about half as strong with normal blending
+        float lens = n->sprite.size() == 5 && n->sprite.compare(0, 4, "Lens") == 0 ? 0.5f : 1.0f;
+        unsigned col = with_alpha(mul_color(n->color, n->tint), xf.alpha * lens);
         const Texture *t = tex(n->sprite);
         if (t && t->w > 0 && t->h > 0) {
             float scx = w / t->w, scy = h / t->h;

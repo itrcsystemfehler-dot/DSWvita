@@ -24,6 +24,8 @@ struct RailOptions {
     int special = 0;        // bikes::Special
     bool one_hand = false;  // auto fire
     bool money = false;     // bonus stage: MONEY (a bomb)
+    float speed = 10;       // pause menu SPEED 5..15 (10 = the bike's own speed)
+    int deadzone = 1;       // pause menu DEADZONE 0..9 (stick dead zone in tenths)
 };
 
 class RailGame {
@@ -43,6 +45,8 @@ public:
     int score() const { return score_; }
     int stars() const { return stars_; }
     int cloth_percent() const;
+    // SPEED / DEADZONE as set in the pause menu (saved by the caller)
+    const Options &options() const { return opts_; }
 
 private:
     enum Phase { Intro, Go, Level, Warning, Boss, BossDead, Results, Photo, GameOver };
@@ -161,7 +165,16 @@ private:
     float phase_time_ = 0;
     float time_ = 0;
     bool paused_ = false;
-    int pause_choice_ = 0;
+    // pause menu (Pause_Main of hud.json): 0 speed, 1 deadzone, 2 resume,
+    // 3 restart, 4 controls, 5 quit; confirm -1 or 0 no / 1 yes
+    int pause_choice_ = 2;
+    int pause_confirm_ = -1;
+    bool pause_controls_ = false;
+    float pause_t_ = 0;
+    UiNode *pause_root_ = nullptr;
+    Result update_pause(const Input &in);
+    void draw_pause();
+    void draw_pause_fallback();
     bool gallery_ = false;
 
     float cam_x_ = 0, cam_y_ = 0;

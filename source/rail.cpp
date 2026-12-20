@@ -1,6 +1,7 @@
 #include "rail.hpp"
 
 #include <algorithm>
+#include <unordered_map>
 #include <cmath>
 #include <cstdio>
 
@@ -67,8 +68,19 @@ RailGame::RailGame(Assets &assets, const GameData &data) : assets_(assets), data
             hud_.reset();
         } else {
             // only the ones that play by themselves; the code drives the rest
-            hud_->set_auto({"Topbar_Points", "Glitch", "SpecialOnGame"});
+            hud_->set_auto({"Topbar_Points", "Glitch", "SpecialOnGame", "Title_Letters"});
             hud_root_ = hud_->find("HUD");
+            pause_root_ = hud_->find("Pause_Main");
+            if (pause_root_) {
+                // Events/Pause_Main sits in the camera's world canvas; measured
+                // against the original's screenshot the group is 2.06 times
+                // bigger than its own scale says.
+                pause_root_->kx = pause_root_->ky = 2.06f;
+                for (const char *off : {"PauseGroup/Select_Option/Btn_OpenSSFolder", "PauseGroup/Sounds",
+                                        "PauseGroup/Options_Menu", "PauseGroup/Controls/Btn_InputChanger",
+                                        "PauseGroup/Controls/[Mobile] BG_Controls"})
+                    if (UiNode *n = pause_root_->find(off)) n->on = false;
+            }
             hud_skip_ = hud_->find("BtnSkipIntro");
             log_printf("hud.json loaded");
         }
@@ -436,22 +448,19 @@ void RailGame::finish_results() {
 RailGame::Result RailGame::update(float dt, const Input &in) {
     if (!st_) return Quit;
     if (paused_) {
-        if (in.hit(SCE_CTRL_UP)) pause_choice_ = (pause_choice_ + 2) % 3;
-        if (in.hit(SCE_CTRL_DOWN)) pause_choice_ = (pause_choice_ + 1) % 3;
-        if (in.hit(SCE_CTRL_START) || in.cancel()) paused_ = false;
-        if (in.confirm()) {
-            paused_ = false;
-            if (pause_choice_ == 1) {
-                start(st_, diff_index_, gallery_, opts_);
-                return Running;
-            }
-            if (pause_choice_ == 2) return Quit;
-        }
-        return Running;
+        pause_t_ += dt;
+        if (pause_root_) hud_->update(pause_root_, dt);
+        return update_pause(in);
     }
     if (in.hit(SCE_CTRL_START) && phase_ != Intro && phase_ != Photo && phase_ != Results && phase_ != GameOver) {
         paused_ = true;
-        pause_choice_ = 0;
+        pause_choice_ = 2;
+        pause_confirm_ = -1;
+        pause_controls_ = false;
+        pause_t_ = 0;
+        if (pause_root_) {
+            if (UiNode *t = pause_root_->find("PauseGroup/Title_Letters")) hud_->restart(t);
+        }
         return Running;
     }
 
@@ -573,7 +582,10 @@ void RailGame::update_player(float dt, const Input &in) {
         mx /= len;
         my /= len;
     }
-    float speed = data_.player_speed * 0.72f;
+    // DEADZONE of the pause menu: stick moves under it do nothing
+    bool dpad = in.down(SCE_CTRL_LEFT) || in.down(SCE_CTRL_RIGHT) || in.down(SCE_CTRL_UP) || in.down(SCE_CTRL_DOWN);
+    if (!dpad && std::sqrt(in.lx * in.lx + in.ly * in.ly) < opts_.deadzone * 0.1f) mx = my = 0;
+    float speed = data_.player_speed * 0.72f * opts_.speed / 10.0f;
     px_ = std::min(data_.max_x, std::max(data_.min_x, px_ + mx * speed * dt));
     py_ = std::min(data_.max_y, std::max(data_.min_y, py_ + my * speed * dt));
     pvx_ = mx;
@@ -1991,12 +2003,177 @@ void RailGame::draw_overlay() {
     } else if (phase_ == Go && phase_time_ < 1.2f) {
         draw::text(SCREEN_W / 2, SCREEN_H / 2, C_WHITE, 2.2f, "GO!", 1);
     }
-    if (paused_) {
-        panel(200);
-        static const char *items[] = {"Resume", "Restart stage", "Quit to menu"};
-        draw::text(SCREEN_W / 2, SCREEN_H / 2 - 50, C_WHITE, 1.4f, "Paused", 1);
-        for (int i = 0; i < 3; i++) {
-            draw::text(SCREEN_W / 2, SCREEN_H / 2 + i * 36, i == pause_choice_ ? C_ACCENT : C_WHITE, 1.1f, items[i], 1);
+    if (paused_) draw_pause();
+}
+
+// ------------------------------------------------------------------ pause menu
+// Pause_Main of the original: SPEED and DEADZONE sliders, RESUME, Restart and
+// QUIT (both ask "Are you sure?"), CONTROLS. The PC-only parts (screenshot
+// folder, key config, sounds) stay off.
+
+namespace {
+const char *kPauseButtons[] = {"Select_Speed", "Select_Deadzone", "Btn_Resume", "Btn_Restart", "Btn_Controls", "Btn_Quit"};
+const char *kPauseGroup = "PauseGroup/Select_Option/";
+
+std::string one_decimal(float v) {
+    char b[16];
+    snprintf(b, sizeof b, "%.1f", v);
+    return b;
+}
+}  // namespace
+
+RailGame::Result RailGame::update_pause(const Input &in) {
+    if (pause_controls_) {
+        if (in.cancel() || in.confirm() || in.hit(SCE_CTRL_START)) {
+            pause_controls_ = false;
+            play("BtnMenuBack");
+        }
+        return Running;
+    }
+    if (pause_confirm_ >= 0) {
+        if (in.hit(SCE_CTRL_LEFT) || in.hit(SCE_CTRL_RIGHT)) {
+            pause_confirm_ ^= 1;
+            play("MenuSelected");
+        }
+        if (in.cancel() || (in.confirm() && pause_confirm_ == 0)) {
+            pause_confirm_ = -1;  // "NOP": back to the button
+            play("BtnMenuBack");
+        } else if (in.confirm()) {
+            play("MenuPressed");
+            paused_ = false;
+            pause_confirm_ = -1;
+            if (pause_choice_ == 3) {
+                start(st_, diff_index_, gallery_, opts_);
+                return Running;
+            }
+            return Quit;
+        }
+        return Running;
+    }
+    int before = pause_choice_;
+    if (in.hit(SCE_CTRL_UP)) pause_choice_ = (pause_choice_ + 5) % 6;
+    if (in.hit(SCE_CTRL_DOWN)) pause_choice_ = (pause_choice_ + 1) % 6;
+    if (pause_choice_ != before) play("MenuSelected");
+    int dir = (in.hit(SCE_CTRL_RIGHT) ? 1 : 0) - (in.hit(SCE_CTRL_LEFT) ? 1 : 0);
+    if (dir && pause_choice_ == 0) opts_.speed = std::min(15.0f, std::max(5.0f, opts_.speed + dir * 0.5f));
+    if (dir && pause_choice_ == 1) opts_.deadzone = std::min(9, std::max(0, opts_.deadzone + dir));
+    if (dir && pause_choice_ <= 1) play("MenuSelected");
+    if (in.hit(SCE_CTRL_START) || in.cancel()) {
+        paused_ = false;
+        return Running;
+    }
+    if (in.confirm()) {
+        switch (pause_choice_) {
+            case 2: paused_ = false; break;
+            case 3:
+            case 5:
+                pause_confirm_ = 0;
+                play("MenuPressed");
+                break;
+            case 4:
+                pause_controls_ = true;
+                play("MenuPressed");
+                break;
+            default: break;
         }
     }
+    return Running;
+}
+
+void RailGame::draw_pause() {
+    if (!pause_root_) {
+        draw_pause_fallback();
+        return;
+    }
+    UiNode *group = pause_root_->find("PauseGroup");
+    if (!group) {
+        draw_pause_fallback();
+        return;
+    }
+    group->on = true;
+    UiNode *opt = group->find("Select_Option");
+    if (opt) opt->on = !pause_controls_;
+    if (UiNode *c = group->find("Controls")) c->on = pause_controls_;
+    for (int i = 0; i < 6; i++) {
+        UiNode *b = pause_root_->find(std::string("PauseGroup/Select_Option/") +
+                                      (i < 2 ? "MoveControllers/" : "") + kPauseButtons[i]);
+        if (!b) continue;
+        bool sel = i == pause_choice_ && pause_confirm_ < 0;
+        if (hud_->has_select_fx(b)) {
+            hud_->select(b, sel);
+        } else if (i < 2) {
+            // the slider is the one that grows and shows the frame
+            if (UiNode *s = b->child(i == 0 ? "Slider_Speed" : "Slider_Deadzone")) {
+                if (hud_->has_select_fx(s)) hud_->select(s, sel);
+                else s->scale = sel ? 1.15f : 1.0f;
+            }
+        }
+        if (UiNode *h = b->child("AreYouSure_Holder")) {
+            h->on = pause_confirm_ >= 0 && i == pause_choice_;
+            for (int k = 0; k < 2; k++) {
+                if (UiNode *yn = h->child(k == 0 ? "Btn_No" : "Btn_Yes")) {
+                    bool on = pause_confirm_ == k;
+                    yn->scale = on ? 1.1f + 0.05f * std::sin(pause_t_ * 8) : 1.0f;
+                    yn->tint = on ? C_WHITE : static_cast<unsigned>(RGBA8(150, 150, 150, 255));
+                }
+            }
+        }
+    }
+    // slider values: the fill ends and the handle sits at the value
+    auto slider = [&](const std::string &base, float v01, const std::string &label) {
+        UiNode *area = pause_root_->find(base + "/Fill Area");
+        if (UiNode *fill = area ? area->child("Fill") : nullptr) {
+            static std::unordered_map<UiNode *, float> extra;  // sizeDelta of the stretched fill
+            if (!extra.count(fill)) extra[fill] = fill->w - (fill->amax_x - fill->amin_x) * area->w;
+            fill->amax_x = std::max(fill->amin_x, v01);
+            fill->w = std::max(0.0f, (fill->amax_x - fill->amin_x) * area->w + extra[fill]);
+        }
+        if (UiNode *slide = pause_root_->find(base + "/Handle Slide Area")) {
+            if (UiNode *hd = slide->child("Handle")) {
+                hd->amin_x = hd->amax_x = v01;
+                for (UiNode &t : hd->children)
+                    if (t.has_text) t.set_text(label);
+            }
+        }
+    };
+    std::string mc = std::string(kPauseGroup) + "MoveControllers/";
+    std::string sp = opts_.speed == std::floor(opts_.speed) ? std::to_string(static_cast<int>(opts_.speed)) : one_decimal(opts_.speed);
+    slider(mc + "Select_Speed/Slider_Speed", (opts_.speed - 5) / 10.0f, sp);
+    slider(mc + "Select_Deadzone/Slider_Deadzone", opts_.deadzone / 9.0f, one_decimal(static_cast<float>(opts_.deadzone)));
+
+    UiNode *ctl = group->find("Controls");
+    UiNode *img = ctl ? ctl->child("Img_Controls") : nullptr;
+    if (img) img->on = false;  // keyboard picture of the PC version
+    if (ctl)
+        if (UiNode *esc = ctl->find("Btn_BackControls/Img_EscKey")) esc->on = false;
+    hud_->draw(pause_root_, 0, 0);
+
+    if (pause_controls_ && img) {
+        // the Vita buttons where the PC version shows its keyboard
+        float x, y, w, h;
+        if (hud_->screen_rect(img, 0, 0, x, y, w, h)) {
+            static const char *kLines[] = {"MOVE        LEFT STICK / D-PAD", "SHOOT       SQUARE / CROSS / R",
+                                           "SPECIAL     TRIANGLE / CIRCLE / L", "SKIP INTRO  R / CROSS",
+                                           "PAUSE       START", "PHOTO MODE  CROSS (STAGE END)"};
+            float lh = h / 6.5f;
+            for (int i = 0; i < 6; i++)
+                hud_->text("upheavtt", lh * 0.75f, x - w / 2, y - h / 2 + lh * (i + 0.25f), w, lh, 3, C_WHITE, kLines[i],
+                           true, 0xFF000000, false);
+        }
+    }
+}
+
+void RailGame::draw_pause_fallback() {
+    draw::rect(0, SCREEN_H / 2 - 130, SCREEN_W, 260, RGBA8(10, 5, 25, 200));
+    std::string sp = one_decimal(opts_.speed);
+    std::string items[] = {"Speed < " + sp + " >", "Deadzone < " + std::to_string(opts_.deadzone) + " >", "Resume",
+                           "Restart", "Controls", "Quit"};
+    draw::text(SCREEN_W / 2, SCREEN_H / 2 - 95, C_WHITE, 1.4f, "Paused", 1);
+    for (int i = 0; i < 6; i++)
+        draw::text(SCREEN_W / 2, SCREEN_H / 2 - 50 + i * 30, i == pause_choice_ ? C_ACCENT : C_WHITE, 1.0f, items[i], 1);
+    if (pause_confirm_ >= 0)
+        draw::text(SCREEN_W / 2, SCREEN_H / 2 + 125, C_ACCENT, 1.0f,
+                   pause_confirm_ ? "Are you sure?  No  [Yes]" : "Are you sure?  [No]  Yes", 1);
+    if (pause_controls_)
+        draw::text(SCREEN_W / 2, SCREEN_H / 2 + 125, C_DIM, 0.8f, "Stick: move  Square/Cross/R: shoot  L/Triangle: special", 1);
 }
