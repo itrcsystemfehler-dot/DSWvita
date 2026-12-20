@@ -287,10 +287,33 @@ bool StageDef::load(const std::string &path, std::string &error) {
 
     const Json &girl = j["girl"];
     float best_area = 0;
+    // Nude patch: the original hides the censor overlays (child "Patch" of the
+    // girl, GirlCheckNude) when its patch file is there, and swaps a few
+    // variants (GirlCheckNudeGameObject). Stage files that already had this
+    // done carry girl.nude_patch.applied.
+    bool nude = !girl["nude_patch"]["applied"].boolean(false);
+    auto censored = [&](const std::string &p) {
+        if (p == "Patch" || starts_with(p, "Patch/")) return true;
+        switch (index) {
+            case 6: return starts_with(p, "girlBoobs/Boobs/BoobsPatch");  // Shannon
+            case 10: return starts_with(p, "BoobsAnim/BoobsNormal");      // Arouse-chan
+            case 16: return starts_with(p, "BoobsPatchNipples");          // Rocketo Sisters
+            default: return false;
+        }
+    };
+    int uncensored = 0;
     for (const Json &it : girl["draw"].items()) {
-        if (!it["active"].boolean(true) || !it["enabled"].boolean(true)) continue;
-        if (it["sight"].boolean(false)) continue;
         std::string p = it["path"].str();
+        if (nude && censored(p)) {
+            uncensored++;
+            continue;
+        }
+        if (nude && index == 10 && starts_with(p, "BoobsAnim/BoobsPatch")) {
+            // shown only with the patch: it may have been stored switched off
+        } else if (!it["active"].boolean(true) || !it["enabled"].boolean(true)) {
+            continue;
+        }
+        if (it["sight"].boolean(false)) continue;
         // Gallery frame, photo overlay and the tint layers used by cut-scenes.
         if (starts_with(p, "Photo") || starts_with(p, "GalleryMode") || starts_with(p, "MasterAlpha")) continue;
         DrawItem d = draw_item(it);
@@ -388,9 +411,9 @@ bool StageDef::load(const std::string &path, std::string &error) {
     for (const Json &m : j["music"].items()) {
         if (m["when"].str() == "boss") boss_music = m["key"].str();
     }
-    log_printf("stage %d (%s): %u images, %u clothes groups, %u enemies, %u waypoints", index, girl_name.c_str(),
-               static_cast<unsigned>(girl_draw.size()), static_cast<unsigned>(groups.size()),
-               static_cast<unsigned>(enemies.size()), static_cast<unsigned>(level.size()));
+    log_printf("stage %d (%s): %u images, %u clothes groups, %u enemies, %u waypoints, %d censor overlays off", index,
+               girl_name.c_str(), static_cast<unsigned>(girl_draw.size()), static_cast<unsigned>(groups.size()),
+               static_cast<unsigned>(enemies.size()), static_cast<unsigned>(level.size()), uncensored);
     return true;
 }
 

@@ -136,6 +136,7 @@ bool LanguageScreen::update(float dt, const Input &in) {
             // the screen.
             room_ = assets_.find_texture("intro_room");
             bg_black_ = intro_->find("TransitionWave/BG_Black");
+            wave_ = intro_->find("TransitionWave/TRANSITION");
             if (UiNode *img = intro_->find("TransitionWave/img_INTRO")) {
                 float x, y, w, h;
                 if (ui_.screen_rect(img, 0, 0, x, y, w, h) && w > 1 && h > 1) {
@@ -157,12 +158,25 @@ bool LanguageScreen::update(float dt, const Input &in) {
             }
         }
         ui_.update(intro_, dt);
+        place_wave();
         if (ui_.take_event("SetAudioEffect")) play("DeepSpaceWaifu");
         // the intro clip ends with LoadMenuScene; any button skips it
         bool skip = time_ > 0.3f && (in.confirm() || in.cancel() || in.hit(SCE_CTRL_START) || in.touch_started);
         if (ui_.take_event("LoadMenuScene") || skip || time_ > 8.0f) phase_ = Done;
     }
     return phase_ == Done;
+}
+
+// In the original a perspective camera looks at the canvas from 8.661 units
+// (30 degrees, canvas scale 1.11). The red wave lies at z -6.3, right in front
+// of the camera, so one of its units is 676.6 px on screen instead of our 60:
+// position and size both grow by that factor, and the wave covers the screen.
+void LanguageScreen::place_wave() {
+    if (!wave_) return;
+    constexpr float kDepth = 676.6f / 60.0f;
+    wave_->off_x = wave_->px * (kDepth - 1);
+    wave_->off_y = wave_->py * (kDepth - 1);
+    wave_->scale = kDepth;
 }
 
 void LanguageScreen::draw_splash() {

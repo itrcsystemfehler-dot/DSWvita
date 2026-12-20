@@ -645,6 +645,16 @@ void OriginalMenu::fill_girl() {
         Girl &gm = girls_[girl_];
         if (gm.logo.empty() && prog_.stage_preview) gm.logo = prog_.stage_preview(gm.stage);
         set_text(st + "/Txt_GirlName", upper(gm.map_name));
+        if (UiNode *nm = n(st + "/Txt_GirlName", false)) {
+            // Best Fit up to 80: the name is about 1.6 times as tall as age and job
+            nm->text.size = 80;
+        }
+        if (UiNode *mask = n(MAP + "/GirlCard/LevelImg/LevelsMask", false)) {
+            // The name's box reaches above the phone mask. In the original the
+            // name is not cut there, it stays whole up to the white card, so the
+            // mask only cuts sideways (swipes) and at the card's top edge.
+            mask->h = 6.4f;
+        }
         set_text(st + "/Txt_GirlBloodType", upper(gm.blood));
         show(st + "/Txt_GirlBloodType", !gm.dlc);
         show(st + "/DlcAcademy_Img", gm.dlc);
@@ -1166,15 +1176,21 @@ void OriginalMenu::draw() {
     };
     // moving background layers (BackgroundMovement) and the bike
     static const char *kLayers[] = {"Montains", "Clouds", "Buildings", "Coconut"};
-    static const float kSpeed[] = {0.25f, 0.12f, 0.45f, 0.8f};
+    // BackgroundMovement: world units per second, the canvas is scaled by 1.11
+    static const float kSpeed[] = {0.5f / 1.11f, 1.0f / 1.11f, 1.5f / 1.11f, 2.0f / 1.11f};
     for (int i = 0; i < 4; i++) {
         UiNode *layer = n(S + "/BG_Other/City/" + kLayers[i]);
         if (!layer || layer->children.empty()) continue;
         float w = layer->children[0].w * layer->children[0].kx;
         if (w > 0) layer->off_x = -std::fmod(time_ * kSpeed[i], w);
     }
-    if (UiNode *water = n(S + "/Water")) water->off_x = -std::fmod(time_ * 1.6f, 16.0f);
-    if (UiNode *bike = n(S + "/BG_Other/Motorcicle")) bike->off_y = 0.06f * std::sin(time_ * 3.1f);
+    if (UiNode *water = n(S + "/Water")) water->off_x = -std::fmod(time_ * 10.0f / 1.11f, 16.0f);
+    if (UiNode *bike = n(S + "/BG_Other/Motorcicle")) {
+        // Motorbike_MainMenu_Idle: up by 0.09 in 0.05 s, down again in 0.1 s (bike scale 0.7)
+        float ph = std::fmod(time_, 0.15f);
+        float up = ph < 0.05f ? ph / 0.05f : 1 - (ph - 0.05f) / 0.1f;
+        bike->off_y = 0.063f * up;
+    }
 
     for (int i = 0; i < 5; i++)
         highlight(OPT + "/" + kMainButtons[i], (screen_ == Main && i == main_choice_) || (screen_ == QuitAsk && i == 4));
@@ -1223,7 +1239,28 @@ void OriginalMenu::draw() {
         const bikes::Bike &bk = bikes::get(bike_);
         set_sprite(S + "/BG_Other/Motorcicle 2/img_motorcylce", bk.menu[static_cast<int>(time_ / 0.1f) % bk.menu.size()]);
     }
-    ui_.draw(root_, 0, view_y_);
+    // GO!: the menu camera tilts by -3.52 degrees and bobs every 0.17 s
+    // (MainCam_Menu_ShakeIdleMENU2, 0.25 s blend; world 0.7 = canvas 0.63)
+    float cam_x = 0, cam_y = 0;
+    root_->extra_rot = 0;
+    if (screen_ == Launch) {
+        float blend = std::min(1.0f, launch_t_ / 0.25f);
+        float ph = std::fmod(launch_t_, 1.0f / 3.0f) * 3.0f;  // 0..1 over 0.333 s
+        float up = ph < 0.5f ? 1 - ph * 2 : (ph - 0.5f) * 2;  // 0.7 -> 0 -> 0.7
+        cam_y = 0.63f * up * blend;
+        cam_x = 0.054f * (1 - up) * blend;
+        root_->extra_rot = 3.52f * blend;
+    }
+    ui_.draw(root_, cam_x, view_y_ + cam_y);
+    if (screen_ == Launch) {
+        // "Particle loading": fast light streaks flying left over the city
+        for (int i = 0; i < 10; i++) {
+            float sp = 900 + 90 * (i % 4);
+            float x = SCREEN_W - std::fmod(launch_t_ * sp + i * 211.0f, SCREEN_W + 240.0f);
+            float y = 150 + std::fmod(i * 97.0f, 300.0f);
+            draw::rect(x, y, 160 + 20 * (i % 3), 2, RGBA8(255, 200, 235, 150));
+        }
+    }
     if (screen_ == Bike) draw_shots();
 
     if (screen_ == Controls) {

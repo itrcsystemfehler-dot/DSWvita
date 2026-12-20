@@ -35,6 +35,9 @@ private:
     // the intro's 3D room, rendered once on the PC (gfx/extra/intro_room.png)
     const Texture *room_ = nullptr;
     UiNode *bg_black_ = nullptr;
+    // the red wave (TRANSITION), drawn at its depth in the original
+    UiNode *wave_ = nullptr;
+    void place_wave();
     void draw_splash();
     float time_ = 0;
     bool intro_started_ = false;

@@ -540,6 +540,9 @@ void Ui::clip_push(float x, float y, float w, float h) {
         c.y1 = std::min(c.y1, p.y1);
     }
     clips_stack_.push_back(c);
+#ifdef UI_TRACE
+    std::printf("CLIP|%.1f|%.1f|%.1f|%.1f\n", c.x0, c.y0, c.x1, c.y1);
+#endif
     apply_clip_rect();
 }
 
