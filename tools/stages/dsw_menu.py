@@ -464,7 +464,8 @@ def find(export, name):
 # Subtrees the Vita menu does not use (links, particles, hidden debug parts).
 SKIP_NODES = {"OtherGamesLinks", "Particles_MenuStart", "Particles_LevelSelect",
               "Graphics", "GirlsSelector", "GirlsSelector_Horizontal"}
-FONTS = ("upheavtt", "YeahPapa", "MAGNETOB", "PressStart2P-Regular", "Blogger_Sans-Medium")
+FONTS = ("upheavtt", "YeahPapa", "MAGNETOB", "PressStart2P-Regular", "Blogger_Sans-Medium",
+         "ERASBD")  # ERASBD: clothes HP number in the stages
 
 
 # ScriptableSkinManager of the main game (filled by skin_table): the scene
@@ -696,7 +697,7 @@ def find_named(nodes, name):
 
 
 def write_hud(export, idx, anims, names, out):
-    """The HUD and the pause menu of the first stage -> hud.json. Every stage
+    """The HUD, the pause menu and the READY?/GO! transition of the first stage -> hud.json. Every stage
     scene has the same HUD below Canvas/Objects_Moving/Objects_MovingGroup;
     the engine fills in score, stars, special bar, clothes and lives."""
     p = None
@@ -719,7 +720,8 @@ def write_hud(export, idx, anims, names, out):
     base = "Canvas/Objects_Moving/Objects_MovingGroup/"
     # the pause menu sits in Canvas/Objects_Moving/Events
     paths = {"HUD": base + "HUD", "BtnSkipIntro": base + "BtnSkipIntro",
-             "Pause_Main": "Canvas/Objects_Moving/Events/Pause_Main"}
+             "Pause_Main": "Canvas/Objects_Moving/Events/Pause_Main",
+             "Transition_Main": "Canvas/Objects_Moving/Events/Transition_Main"}
     for name, path in paths.items():
         node = find_node(tree, path) or find_named(tree, name)
         if node is None:

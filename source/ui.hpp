@@ -160,7 +160,9 @@ public:
               bool wrap = true);
 
     // Runs the effects of all active nodes below root.
-    void update(UiNode *root, float dt);
+    // new_frame false: another root in the same frame (effects of nodes
+    // that stay on must not restart).
+    void update(UiNode *root, float dt, bool new_frame = true);
     // Animation events (other than DisableThis) fired since the last call
     // that took them, e.g. "LoadMenuScene" at the end of the intro.
     bool take_event(const std::string &name);

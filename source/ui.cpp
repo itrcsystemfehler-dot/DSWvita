@@ -672,8 +672,8 @@ bool Ui::take_event(const std::string &name) {
     return true;
 }
 
-void Ui::update(UiNode *root, float dt) {
-    frame_++;
+void Ui::update(UiNode *root, float dt, bool new_frame) {
+    if (new_frame || frame_ == 0) frame_++;
     if (!root) return;
     for (UiNode *p = root->parent; p; p = p->parent)
         if (!p->on) return;

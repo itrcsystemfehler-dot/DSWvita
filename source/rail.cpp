@@ -68,7 +68,10 @@ RailGame::RailGame(Assets &assets, const GameData &data) : assets_(assets), data
             hud_.reset();
         } else {
             // only the ones that play by themselves; the code drives the rest
-            hud_->set_auto({"Topbar_Points", "Glitch", "SpecialOnGame", "Title_Letters"});
+            hud_->set_auto({"Topbar_Points", "Glitch", "SpecialOnGame", "Title_Letters", "Transition", "Ready"});
+            trans_root_ = hud_->find("Transition_Main");
+            // the GO! flash is a plain white Image without a sprite
+            if (UiNode *f = trans_root_ ? trans_root_->find("GoTransition/FlashGoBG") : nullptr) f->has_image = true;
             hud_root_ = hud_->find("HUD");
             pause_root_ = hud_->find("Pause_Main");
             if (pause_root_) {
@@ -189,6 +192,7 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const 
     fire_cd_ = 0;
     flash_screen_ = 0;
     shake_ = 0;
+    bomb_t_ = -1;
     px_ = 0;
     py_ = -2.5f;
     pvx_ = 0;
@@ -297,6 +301,7 @@ void RailGame::preload() {
             for (const auto &kv : c->tracks)
                 for (const auto &k : kv.second.sprites) add(k.second);
     for (const PowerUpDef &p : st_->powerups) add(p.sprite);
+    add("SHOOT_3_66e724");  // the bomb's ring
     for (const GameData::Assistant &a : data_.assistants) add(a.bullet_sprite);
     for (const auto *list : {&data_.ship_idle, &data_.ship_left, &data_.ship_right, &data_.ship_down, &data_.enemy_bullet_frames})
         for (const std::string &s : *list) add(s);
@@ -337,8 +342,12 @@ void RailGame::enter(Phase p) {
             }
             player_visible_ = true;
             px_ = 0;
-            py_ = -4.5f;
+            py_ = trans_root_ ? -2.5f : -4.5f;
             invuln_ = 1.7f;
+            if (trans_root_) {
+                hud_->trigger(trans_root_, "goGo");  // GO! banner with its flash
+                play("VoiceGo");
+            }
             break;
         case Level:
             set_path(st_->level, false);
@@ -449,7 +458,12 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
     if (!st_) return Quit;
     if (paused_) {
         pause_t_ += dt;
-        if (pause_root_) hud_->update(pause_root_, dt);
+        if (pause_root_) {
+            // the HUD stands still but stays "seen" (no restart after the pause)
+            hud_->update(pause_root_, dt);
+            for (UiNode *r : {hud_root_, hud_skip_, trans_root_})
+                if (r) hud_->update(r, 0, false);
+        }
         return update_pause(in);
     }
     if (in.hit(SCE_CTRL_START) && phase_ != Intro && phase_ != Photo && phase_ != Results && phase_ != GameOver) {
@@ -466,7 +480,8 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
 
     if (hud_) {
         if (hud_root_) hud_->update(hud_root_, dt);
-        if (hud_skip_) hud_->update(hud_skip_, dt);
+        if (hud_skip_) hud_->update(hud_skip_, dt, !hud_root_);
+        if (trans_root_) hud_->update(trans_root_, dt, false);
     }
     if (slow_on_) dt *= 0.5f;  // slow motion: the whole game at half speed
     time_ += dt;
@@ -478,11 +493,18 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
 
     switch (phase_) {
         case Intro:
-            move_camera(dt, 1.0f);
+            // with the original transition: 1 s black, 2 s the curtain slides
+            // away, READY? from 3 s, "Are you ready?" at 3.5 s, the camera
+            // starts at 4 s
+            if (trans_root_ && !ready_voice_ && phase_time_ >= 3.5f) {
+                ready_voice_ = true;
+                play("VoiceReady");
+            }
+            if (!trans_root_ || phase_time_ >= 4.0f) move_camera(dt, 1.0f);
             if (mover_.done || in.hit(SCE_CTRL_START) || in.confirm() || in.hit(SCE_CTRL_RTRIGGER)) enter(Go);
             break;
         case Go:
-            py_ = std::min(-2.5f, -4.5f + phase_time_ * 2.0f / 1.7f);
+            if (!trans_root_) py_ = std::min(-2.5f, -4.5f + phase_time_ * 2.0f / 1.7f);
             if (phase_time_ >= 1.7f) enter(Level);
             break;
         case Level:
@@ -549,6 +571,7 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
     }
     update_sparks(dt);
     update_booms(dt);
+    update_bomb(dt);
 
     // Animated skirt: toggles between its two frames (GirlSpriteSystem).
     return Running;
@@ -682,10 +705,18 @@ void RailGame::use_special() {
     }
     charges_--;
     play("SpecialUse");
-    flash_screen_ = 1;
-    shake_ = 0.4f;
     bullets_to_coins();
     volleys_.clear();
+    if (sp == bikes::Bomb && !opts_.money) {
+        bomb_t_ = 0;
+        bomb_x_ = px_;
+        bomb_y_ = py_;
+        bomb_second_clear_ = false;
+        shake_ = std::max(shake_, 0.05f);
+        return;
+    }
+    flash_screen_ = 1;
+    shake_ = 0.4f;
     if (sp == bikes::Waifu) waifu_t_ = 0;
     for (EnemyRt &e : enemies_) {
         if (e.state != 2 || e.def->boss || e.def->miniboss || e.def->phase == 1) continue;
@@ -1573,6 +1604,7 @@ void RailGame::draw() {
         draw_player();
     }
     draw_booms();
+    draw_bomb();
     for (const Spark &s : sparks_) {
         float a = s.life / s.max_life;
         float r = s.size * a;
@@ -1836,6 +1868,12 @@ void RailGame::setup_hud() {
         n->uv_x = n->uv_y = 0;  // the menu's scrolling prism, not wanted here
     }
     if (hud_skip_) hud_skip_->on = true;
+    ready_voice_ = false;
+    if (trans_root_) {
+        // back to the black curtain (TransitionREADYAnim)
+        for (UiNode &c : trans_root_->children) c.on = false;
+        hud_->restart(trans_root_);
+    }
     for (UiNode *n : {hud_root_, hud_skip_})
         if (n) hud_->restart(n);
 }
@@ -1888,6 +1926,8 @@ void RailGame::draw_original_hud() {
         if (UiNode *f = hud_node("EnemyHud/Slider_EnemyLife/Fill Area/Fill"))
             f->fill_x = max_hp > 0 ? static_cast<float>(hp) / max_hp : 0;
     }
+    // curtain, READY? and GO! lie below the HUD (as in the video)
+    if (trans_root_) hud_->draw(trans_root_, 0, 0);
     hud_->draw(hud_root_, 0, 0);
 }
 
@@ -1900,6 +1940,12 @@ void RailGame::draw_hud() {
         return;
     }
     if (phase_ == Intro) {
+        if (hud_ && hud_root_ && trans_root_) {
+            // as in the original: HUD over the curtain, the skip balloon below
+            draw_original_hud();
+            if (hud_skip_) hud_->draw(hud_skip_, 0, 0);
+            return;
+        }
         if (hud_ && hud_skip_) {
             hud_->draw(hud_skip_, 0, 0);  // "skip intro? R"
         } else {
@@ -2000,7 +2046,7 @@ void RailGame::draw_overlay() {
         panel(150);
         draw::text(SCREEN_W / 2, SCREEN_H / 2 - 10, RGBA8(255, 90, 120, 255), 2.2f, "DATE OVER", 1);
         if (phase_time_ > 1.5f) draw::text(SCREEN_W / 2, SCREEN_H / 2 + 40, C_DIM, 0.9f, "X: try again   O: give up", 1);
-    } else if (phase_ == Go && phase_time_ < 1.2f) {
+    } else if (phase_ == Go && phase_time_ < 1.2f && !trans_root_) {
         draw::text(SCREEN_W / 2, SCREEN_H / 2, C_WHITE, 2.2f, "GO!", 1);
     }
     if (paused_) draw_pause();
@@ -2176,4 +2222,64 @@ void RailGame::draw_pause_fallback() {
                    pause_confirm_ ? "Are you sure?  No  [Yes]" : "Are you sure?  [No]  Yes", 1);
     if (pause_controls_)
         draw::text(SCREEN_W / 2, SCREEN_H / 2 + 125, C_DIM, 0.8f, "Stick: move  Square/Cross/R: shoot  L/Triangle: special", 1);
+}
+
+// ------------------------------------------------------------------ bomb
+
+namespace {
+constexpr float kBombTime = 1.5f;
+constexpr float kBombEnd = 18.0f;  // radius at the end (screen 16 x 9)
+}  // namespace
+
+float RailGame::bomb_radius() const {
+    float k = std::min(1.0f, bomb_t_ / kBombTime);
+    return 0.1f + (kBombEnd - 0.1f) * k;
+}
+
+void RailGame::update_bomb(float dt) {
+    if (bomb_t_ < 0) return;
+    bomb_t_ += dt;
+    if (bomb_t_ >= 1.0f && !bomb_second_clear_) {
+        bomb_second_clear_ = true;  // a second sweep for bullets fired meanwhile
+        bullets_to_coins();
+    }
+    // the ring is a child of the bike: it moves with it
+    bomb_x_ = px_;
+    bomb_y_ = py_;
+    float r = bomb_radius();
+    for (EnemyRt &e : enemies_) {
+        if (e.state != 2 || e.def->boss || e.def->miniboss || e.def->phase == 1) continue;
+        for (size_t u = 0; u < e.units.size(); u++) {
+            UnitRt &ur = e.units[u];
+            if (!ur.alive) continue;
+            float ux, uy;
+            if (!unit_local(e, ur, ux, uy)) continue;
+            const UnitDef &d = e.tmpl->units[u];
+            float dx = ux + d.col.cx - bomb_x_, dy = uy + d.col.cy - bomb_y_;
+            float reach = r + std::max(d.col.w, d.col.h) * 0.5f;
+            if (dx * dx + dy * dy < reach * reach) kill_unit(e, ur, true);
+        }
+    }
+    if (bomb_t_ > kBombTime) bomb_t_ = -1;
+}
+
+void RailGame::draw_bomb() {
+    if (bomb_t_ < 0) return;
+    // white flash over the screen, alpha 0.57, gone after 0.67 s
+    float fl = 0.57f * (1 - bomb_t_ / 0.67f);
+    if (fl > 0) draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(255, 255, 255, static_cast<int>(fl * 255)));
+    float a = std::min(1.0f, bomb_t_ / 0.33f);
+    if (bomb_t_ > 1.0f) a *= std::max(0.0f, 1 - (bomb_t_ - 1.0f) / (kBombTime - 1.0f));
+    if (a <= 0) return;
+    float r = bomb_radius();
+    float size = std::max(0.05f, r / 5) * PX;  // the drops grow with the ring (r / 5)
+    const Texture *t = tex("SHOOT_3_66e724");
+    float aspect = t && t->h > 0 ? static_cast<float>(t->w) / t->h : 1.0f;
+    unsigned col = RGBA8(255, 255, 255, static_cast<int>(a * 255));
+    for (int i = 0; i < 24; i++) {
+        float ang = i * 15 * DEG;
+        float x = bomb_x_ + std::cos(ang) * r, y = bomb_y_ + std::sin(ang) * r;
+        // the drop's picture points right: turned to point outwards
+        sprite(t ? "SHOOT_3_66e724" : "", sx(x), sy(y), size * aspect, size, i * 15.0f, t ? col : RGBA8(120, 240, 255, static_cast<int>(a * 255)));
+    }
 }
