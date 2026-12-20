@@ -25,6 +25,19 @@ const std::string BEHIND = PH + "/LevelImg/LevelsMask/BehindLevel";
 const std::string GI = GC + "/GirlInformation";
 const std::string GM = GI + "/Gameplay";
 const std::string BC = L + "/btnChoice";
+const std::string MAP = GC + "/GirlSelect_Map";
+const std::string MS = MAP + "/MapSelector";
+const std::string MCARD = MAP + "/GirlCard/LevelImg/LevelsMask/Level";
+const std::string MINFO = MAP + "/Girl_UnlockInfos";
+
+// Animator controllers that play by themselves; the others are the original's
+// script driven ones (camera, menu panels, card swipe) that the code does.
+const std::vector<std::string> kAutoAnimators = {
+    "Title_Letters", "TextStart", "Star",  "Topbar_Points",       "CityMapBG",        "Tower",
+    "MenuGirls",     "SelectLanguage",     "DlcLogoChangeSprite", "BtnGirl_MapSelector", "TinderMenuDisable"};
+
+constexpr float BEAR_SPEED = 800;  // MapSelector pixels per second (NavMesh agent speed 10)
+constexpr float MAP_ZOOM = 0.86f;  // size of the map at its start zoom, measured on the PC version
 
 const char *kMainButtons[] = {"Btn_StartHD", "Btn_GalleryMode", "Btn_Options", "Btn_Credits", "Btn_Quit"};
 const char *kOptionButtons[] = {"Btn_Controls", "Btn_Sounds", "Btn_ResetSave", "Btn_BackOptions"};
@@ -57,6 +70,12 @@ std::string thousands(int v) {
     return s;
 }
 
+// The descriptions keep "\n" as two characters.
+std::string unescape(std::string s) {
+    for (size_t p = s.find("\\n"); p != std::string::npos; p = s.find("\\n", p)) s.replace(p, 2, "\n");
+    return s;
+}
+
 float ease(float t) {
     t = std::min(1.0f, std::max(0.0f, t));
     return t * t * (3 - 2 * t);
@@ -81,18 +100,21 @@ OriginalMenu::OriginalMenu(Assets &assets, Ui &ui, const GameData &data, MenuPro
         x.stage = g["index"].integer(static_cast<int>(i));  // girl i plays stage_i.json
         if (prog_.stage_exists && !prog_.stage_exists(x.stage)) continue;
         x.name = g["achievKey"].str(g["girlName"].str());
+        x.map_name = g["girlName"].str();  // DLC girls: "Voula Hirose, 25"
+        if (x.map_name.find(',') != std::string::npos) x.map_name = x.map_name.substr(0, x.map_name.find(','));
         x.card_name = card_name(g["achievKey"].str(), g["girlName"].str());
         x.logo = g["logo"].str();
         x.job = upper(g["job_en"].str());
         x.blood = g["bloodType_en"].str();
-        x.tags = g["tag_en"].str();
-        x.description = g["description_en"].str();
+        x.tags = unescape(g["tag_en"].str());
+        x.description = unescape(g["description_en"].str());
         x.stars_needed = g["unlockByStars"].integer(1) ? g["qntStarsToUnlock"].integer(0) : 0;
         x.bonus = g["isBonusStage"].integer(0) != 0;
         x.dlc = g["dlcType"].integer(0) != 0;
         girls_.push_back(x);
     }
     if (prog_.difficulty) difficulty_ = *prog_.difficulty;
+    ui_.set_auto(kAutoAnimators);
     setup_nodes();
     for (const char *k : {"MenuSelected", "MenuPressed", "BtnMenuBack", "CardFlip", "OnYesClick"}) sound(k);
     log_printf("original menu: %u girls", static_cast<unsigned>(girls_.size()));
@@ -134,7 +156,9 @@ void OriginalMenu::setup_nodes() {
     show(MO + "/Controls/Img_Controls", false);
     for (const char *p : {"Btn_Facebook", "Btn_Youtube", "Btn_Twitter", "Btn_Discord", "Txt_VisitUs", "Btn_Feedback"})
         show(CR + "/Social/" + p, false);
-    show(PH + "/Btn_BackToMapSelector", false);
+    // R shows / hides the world map: the R picture stays, the PC pad icon goes
+    for (const std::string &b : {PH + "/Btn_BackToMapSelector", MAP + "/Btn_BackToTinder"})
+        show(b + "/Img_EscController", false);
     for (const char *p : {"OneHandModeScreen", "BikeSelect", "SpecialSelect", "Gameplay", "BlockBtn_Back",
                           "Description/ElizaBeth", "Description/Normal/TextMeshPro Text"})
         show(GI + "/" + p, false);
@@ -143,6 +167,7 @@ void OriginalMenu::setup_nodes() {
     show(BC + "/Btn_OneHandMode", false);
     show(CARD + "/TinderLockedGirl/DlcAcademy", false);
     show(CARD + "/UnlockGirl_Animation", false);
+    setup_map();
     // Lives per difficulty, as OnStartDificultyHPText writes them.
     for (int i = 0; i < 5 && i < static_cast<int>(data_.difficulty.size()); i++)
         set_text(GM + "/Dificulty/" + kDiffButtons[i] + "/" + kDiffHp[i], "x" + std::to_string(data_.difficulty[i].lives));
@@ -156,9 +181,23 @@ void OriginalMenu::enter_main() { go(Main); }
 void OriginalMenu::enter_girls(int stage_index) {
     for (size_t i = 0; i < girls_.size(); i++)
         if (girls_[i].stage == stage_index) girl_ = static_cast<int>(i);
-    go(Phone);
+    bool tinder = !map_ || (prog_.tinder && *prog_.tinder == 1);
+    if (!tinder) enter_map(true);
+    go(tinder ? Phone : Map);
     view_y_ = view_to_;
     view_t_ = 1;
+}
+
+// Shows a part, or lets its Animator fade it out (TinderMenuDisable: 0.5 s).
+void OriginalMenu::fade(UiNode *x, bool on) {
+    if (!x) return;
+    if (on) {
+        if (!x->on || x->state != (x->ctrl ? x->ctrl->start : std::string())) ui_.restart(x);
+        x->on = true;
+        x->alpha = 1;
+    } else if (x->on && !ui_.trigger(x, "Disable")) {
+        x->on = false;
+    }
 }
 
 void OriginalMenu::pan_to(float y) {
@@ -194,7 +233,8 @@ void OriginalMenu::go(Screen s) {
         float y = l->py + 2.0f;
         if (std::fabs(view_to_ - y) > 0.01f) pan_to(y);
     }
-    show(PH, s == Phone);
+    fade(n(PH), s == Phone);
+    if (map_) fade(map_, s == Map);
     show(GI, s == Info || s == GameMode);
     show(BC, s == Info);
     show(GM, s == GameMode);
@@ -204,6 +244,273 @@ void OriginalMenu::go(Screen s) {
     if (s == Info && info_fade_ <= 0) info_fade_ = 0.001f;
     if (s == Phone) info_fade_ = 0;
     fill_girl();
+}
+
+// --------------------------------------------------------------- world map
+
+void OriginalMenu::setup_map() {
+    map_ = root_ ? root_->find(MAP) : nullptr;
+    if (!map_) return;
+    ms_ = root_->find(MS);
+    bear_ = root_->find(MS + "/Map_PlayerBear");
+    UiNode *w0 = root_->find(MS + "/World_MainGame"), *w1 = root_->find(MS + "/World_MainGame_Academy");
+    if (!ms_ || !bear_ || !w0) {
+        log_printf("menu.json: world map incomplete, the phone selection is used");
+        map_ = nullptr;
+        return;
+    }
+    bear_move_ = bear_->child("Map_PlayerBear_BikeMoving");
+    bear_stop_ = bear_->child("Map_PlayerBear_BearStopped");
+    bear_go_ = bear_->child("Btn_Yes_Map");
+    show(MAP + "/KoboldUnlock_Anim", false);
+    show(MAP + "/EmpyBtn_FixTarget", false);
+    show(MINFO + "/GirlInfo_Items", false);
+    show(MINFO + "/Slider_Zoom", false);
+    show(MCARD + "/GirlStatus_FlatJustice", false);
+    show(MCARD + "/TinderLockedGirl/DlcAcademy", false);
+    show(MCARD + "/PixelGirls", false);
+    UiNode *worlds[2] = {w0, w1};
+    for (int w = 0; w < 2; w++) {
+        World &wd = worlds_[w];
+        wd.node = worlds[w];
+        if (!wd.node) continue;
+        if (UiNode *cw = wd.node->child("ChangeWorld")) {
+            if (UiNode *dlc = cw->child("DlcAcademy")) dlc->on = false;  // the DLC is on the Vita
+            wd.next = cw->child("NextWorld");
+        }
+        if (UiNode *paths = wd.node->child("Paths")) {
+            wd.start = paths->child("Start");
+            for (UiNode &p : paths->children) wd.buttons.push_back(&p);
+        }
+        if (wd.next) wd.buttons.push_back(wd.next);
+        for (UiNode &c : wd.node->children) {
+            if (!c.button) continue;
+            int gi = -1;
+            for (size_t i = 0; i < girls_.size(); i++)
+                if (girls_[i].map_name == c.name) gi = static_cast<int>(i);
+            if (gi < 0) {
+                c.on = false;  // a girl without stage file
+                continue;
+            }
+            map_girl_[&c] = gi;
+            wd.buttons.push_back(&c);
+        }
+    }
+    // the second world needs girls on it
+    bool academy = false;
+    for (auto &kv : map_girl_)
+        if (worlds_[1].node && kv.first->parent == worlds_[1].node) academy = true;
+    if (!academy && worlds_[0].next) worlds_[0].next->on = false;
+    show_world(0);
+}
+
+// The map lies 1.15 behind the canvas (Map_MapMovement zoom): the perspective
+// camera shows it smaller, about the middle of the screen.
+void OriginalMenu::place_map() {
+    float cx, cy;
+    ui_.to_local(map_, 0, view_to_, cx, cy);
+    ms_->scale = MAP_ZOOM;
+    ms_->off_x = MAP_ZOOM * map_scroll_ + (1 - MAP_ZOOM) * (cx - ms_->px);
+    ms_->off_y = (1 - MAP_ZOOM) * (cy - ms_->py);
+}
+
+void OriginalMenu::show_world(int w) {
+    world_ = w;
+    for (int i = 0; i < 2; i++)
+        if (worlds_[i].node) worlds_[i].node->on = i == w;
+}
+
+bool OriginalMenu::map_valid(UiNode *b) const {
+    if (!b) return false;
+    for (UiNode *p = b; p && p != map_; p = p->parent)
+        if (!p->on) return false;
+    auto it = map_girl_.find(b);
+    return it == map_girl_.end() || unlocked(it->second);
+}
+
+void OriginalMenu::map_point(UiNode *b, float &x, float &y) {
+    float wx, wy;
+    ui_.world_pos(b, wx, wy);
+    ui_.to_local(ms_, wx, wy, x, y);
+}
+
+// Shortest way over the buttons' neighbours (the roads of the map).
+std::vector<UiNode *> OriginalMenu::map_route(UiNode *from, UiNode *to) {
+    std::vector<UiNode *> out;
+    if (!to) return out;
+    if (!from || from == to) {
+        out.push_back(to);
+        return out;
+    }
+    const World &wd = worlds_[world_];
+    std::map<UiNode *, UiNode *> prev;
+    std::vector<UiNode *> queue{from};
+    prev[from] = nullptr;
+    for (size_t qi = 0; qi < queue.size() && !prev.count(to); qi++) {
+        UiNode *c = queue[qi];
+        std::vector<UiNode *> next;
+        for (const auto &kv : c->nav)
+            if (UiNode *x = ui_.find(kv.second)) next.push_back(x);
+        for (UiNode *o : wd.buttons)  // roads go both ways
+            for (const auto &kv : o->nav)
+                if (ui_.find(kv.second) == c) next.push_back(o);
+        for (UiNode *x : next)
+            if (!prev.count(x) && x->on) {
+                prev[x] = c;
+                queue.push_back(x);
+            }
+    }
+    if (!prev.count(to)) {
+        out.push_back(to);
+        return out;
+    }
+    for (UiNode *x = to; x && x != from; x = prev[x]) out.insert(out.begin(), x);
+    return out;
+}
+
+void OriginalMenu::map_select(UiNode *b) {
+    if (!b || b == map_sel_) return;
+    if (map_sel_) ui_.select(map_sel_, false);
+    map_sel_ = b;
+    ui_.select(b, true);
+    UiNode *from = bear_moving_ && !bear_path_.empty() ? bear_path_.front() : bear_at_;
+    std::vector<UiNode *> route = map_route(from, b);
+    if (bear_moving_ && !bear_path_.empty()) route.insert(route.begin(), bear_path_.front());
+    bear_path_ = route;
+    play("CardFlip");
+    auto it = map_girl_.find(b);
+    if (it != map_girl_.end()) {
+        girl_ = it->second;
+        fill_girl();
+    }
+}
+
+// Opens the map: the bear stands at the girl played last (or at Start).
+void OriginalMenu::enter_map(bool jump) {
+    if (!map_) return;
+    UiNode *at = nullptr;
+    // first visit without a stage played: the bear starts at "Start"
+    bool known = bear_at_ != nullptr || (prog_.last_stage && *prog_.last_stage >= 0);
+    if (!bear_at_ && prog_.last_stage)
+        for (size_t i = 0; i < girls_.size(); i++)
+            if (girls_[i].stage == *prog_.last_stage) girl_ = static_cast<int>(i);
+    for (auto &kv : map_girl_)
+        if (kv.second == girl_ && known && map_valid(kv.first)) at = kv.first;
+    int w = at && worlds_[1].node && at->parent == worlds_[1].node ? 1 : 0;
+    show_world(w);
+    if (!at) at = worlds_[w].start;
+    if (!at) return;
+    if (map_sel_) ui_.select(map_sel_, false);
+    map_sel_ = at;
+    ui_.select(at, true);
+    bear_at_ = at;
+    bear_path_.clear();
+    bear_moving_ = false;
+    float x, y;
+    map_point(at, x, y);
+    bear_->px = x;
+    bear_->py = y;
+    if (jump) map_scroll_ = -5.44f * bear_->px / 1100.0f;  // else it scrolls there
+    place_map();
+}
+
+void OriginalMenu::update_map(float dt, int dx, int dy, bool ok, bool back, bool toggle) {
+    // the bear drives from button to button
+    if (!bear_path_.empty()) {
+        float tx, ty;
+        map_point(bear_path_.front(), tx, ty);
+        float ddx = tx - bear_->px, ddy = ty - bear_->py, d = std::sqrt(ddx * ddx + ddy * ddy);
+        float stepd = BEAR_SPEED * dt;
+        if (bear_move_ && std::fabs(ddx) > 1) bear_move_->kx = std::fabs(bear_move_->base_kx) * (ddx < 0 ? -1 : 1);
+        if (d <= stepd) {
+            bear_->px = tx;
+            bear_->py = ty;
+            bear_at_ = bear_path_.front();
+            bear_path_.erase(bear_path_.begin());
+        } else {
+            bear_->px += ddx / d * stepd;
+            bear_->py += ddy / d * stepd;
+        }
+    }
+    bear_moving_ = !bear_path_.empty();
+    if (bear_move_) {
+        bear_move_->alpha = bear_moving_ ? 1.0f : 0.0f;
+        bear_move_->off_y = bear_moving_ && std::fmod(time_, 0.333f) < 0.167f ? 0.03f : 0.0f;
+    }
+    if (bear_stop_) bear_stop_->alpha = bear_moving_ ? 0.0f : 1.0f;
+    bool at_girl = !bear_moving_ && bear_at_ == map_sel_ && map_girl_.count(map_sel_);
+    if (bear_go_) bear_go_->on = at_girl;
+    // the map follows the bear once it stands (Map_MapMovement)
+    if (!bear_moving_) {
+        float target = -5.44f * bear_->px / 1100.0f, d = target - map_scroll_, st = 8 * dt;
+        map_scroll_ = std::fabs(d) <= st ? target : map_scroll_ + (d > 0 ? st : -st);
+    }
+    place_map();
+    for (auto &kv : map_girl_) {
+        bool locked = !unlocked(kv.second);
+        if (UiNode *lk = kv.first->child("GirlMap_Locked")) {
+            lk->alpha = locked ? 1.0f : 0.0f;
+            if (UiNode *t = lk->child("GirlMap_TxtQntStarsToUnlock"))
+                t->set_text(std::to_string(girls_[kv.second].stars_needed));
+            if (UiNode *it = lk->child("GirlMap_ItemNeeded_BG")) it->on = false;
+        }
+    }
+
+    if (back) {
+        play("BtnMenuBack");
+        go(Main);
+        return;
+    }
+    if (toggle && toggle_cool_ <= 0) {
+        toggle_cool_ = 0.5f;
+        play("MenuPressed");
+        if (prog_.tinder) *prog_.tinder = 1;
+        if (prog_.save) prog_.save();
+        go(Phone);
+        return;
+    }
+    if (dx || dy) {
+        char c = dy < 0 ? 'u' : dy > 0 ? 'd' : dx < 0 ? 'l' : 'r';
+        UiNode *cur = map_sel_;
+        // locked girls are skipped like disabled buttons: follow the same direction
+        for (int hop = 0; cur && hop < 4; hop++) {
+            auto it = cur->nav.find(c);
+            UiNode *nx = it == cur->nav.end() ? nullptr : ui_.find(it->second);
+            if (!nx || !nx->on) break;
+            if (map_valid(nx)) {
+                map_select(nx);
+                break;
+            }
+            cur = nx;
+        }
+    }
+    if (ok && map_sel_ && !bear_moving_ && bear_at_ == map_sel_) {
+        if (map_sel_ == worlds_[world_].next) {
+            int w = 1 - world_;
+            if (worlds_[w].node) {
+                play("MenuPressed");
+                show_world(w);
+                UiNode *arrive = worlds_[w].next ? worlds_[w].next : worlds_[w].start;
+                ui_.select(map_sel_, false);
+                map_sel_ = bear_at_ = arrive;
+                ui_.select(arrive, true);
+                float x, y;
+                map_point(arrive, x, y);
+                bear_->px = x;
+                bear_->py = y;
+                map_scroll_ = -5.44f * x / 1100.0f;
+            }
+        } else if (map_girl_.count(map_sel_)) {
+            if (unlocked(girl_)) {
+                play("RandomMenuSelect" + std::to_string(1 + static_cast<int>(time_ * 1000) % 7));
+                from_map_ = true;
+                info_fade_ = 0.001f;
+                go(Info);
+            } else {
+                play("BtnMenuBack");
+            }
+        }
+    }
 }
 
 // -------------------------------------------------------------- progress
@@ -275,6 +582,31 @@ void OriginalMenu::fill_girl() {
         for (int k = 0; k < 5; k++) show(base + "/Stars/Star" + std::to_string(k) + "_Unlock", k < stars);
         show(base + "/Txt_BonusStage", g.bonus);
     }
+    // world map: the phone in the hand and the bar below the map
+    if (map_) {
+        const std::string st = MCARD + "/GirlStatus_MainGame";
+        Girl &gm = girls_[girl_];
+        if (gm.logo.empty() && prog_.stage_preview) gm.logo = prog_.stage_preview(gm.stage);
+        set_text(st + "/Txt_GirlName", upper(gm.map_name));
+        set_text(st + "/Txt_GirlBloodType", upper(gm.blood));
+        show(st + "/Txt_GirlBloodType", !gm.dlc);
+        show(st + "/DlcAcademy_Img", gm.dlc);
+        set_text(st + "/Txt_GirlJob", gm.job);
+        set_sprite(MCARD + "/Img_Girl", gm.logo);
+        show(MCARD + "/TinderLockedGirl", !unlocked(girl_));
+        set_text(MCARD + "/TinderLockedGirl/NormalBlock/Txt_GirlsUnlocked", std::to_string(gm.stars_needed));
+        const std::string pc = MINFO + "/GirlInfo_PointsAndCloth";
+        if (UiNode *bar = n(pc + "/BarFill_Cloth/BarFill")) bar->fill_x = complete ? 1.0f : cloth / 100.0f;
+        if (UiNode *t = n(pc + "/Txt_Percent")) {
+            t->set_text(complete ? "COMPLETE" : std::to_string(cloth) + "%");
+            t->tint = complete ? C_YELLOW : C_WHITE;
+        }
+        for (int k = 0; k < 5; k++) show(pc + "/Stars/Star" + std::to_string(k) + "_Unlock", k < stars);
+        show(pc + "/BG_BonusStage", gm.bonus);
+        set_text(MINFO + "/GirlInfo_QntAtual/Txt_QntStarAtmNumber", std::to_string(total_stars()));
+        set_text(MINFO + "/GirlInfo_GirlsUnlocked/Txt_QntGirlsUnlocked", std::to_string(girls_unlocked()));
+    }
+
     // star counters
     const std::string ui = PH + "/Girl_UnlockInfos";
     set_text(ui + "/QntAtual/Txt_QntStarAtmNumber", std::to_string(total_stars()));
@@ -353,6 +685,8 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
     time_ += dt;
     screen_time_ += dt;
     nav_cool_ -= dt;
+    toggle_cool_ -= dt;
+    ui_.update(root_, dt);
     if (view_t_ < 1) {
         view_t_ = std::min(1.0f, view_t_ + dt / 0.45f);
         view_y_ = view_from_ + (view_to_ - view_from_) * ease(view_t_);
@@ -372,7 +706,14 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
             if (ok) {
                 play("MenuPressed");
                 switch (main_choice_) {
-                    case 0: go(Phone); break;
+                    case 0:
+                        if (map_ && !(prog_.tinder && *prog_.tinder == 1)) {
+                            enter_map(true);
+                            go(Map);
+                        } else {
+                            go(Phone);
+                        }
+                        break;
                     case 1: return Gallery;
                     case 2:
                         option_choice_ = 0;
@@ -479,6 +820,7 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
                         fill_girl();
                     } else {
                         info_fade_ = 0.001f;
+                        from_map_ = false;
                         go(Info);
                     }
                 }
@@ -487,6 +829,16 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
             if (back) {
                 play("BtnMenuBack");
                 go(Main);
+                break;
+            }
+            if (map_ && toggle_cool_ <= 0 && (in.hit(SCE_CTRL_RTRIGGER) || in.hit(SCE_CTRL_TRIANGLE))) {
+                // "show world map" (R)
+                toggle_cool_ = 0.5f;
+                play("MenuPressed");
+                if (prog_.tinder) *prog_.tinder = 0;
+                if (prog_.save) prog_.save();
+                enter_map(true);
+                go(Map);
                 break;
             }
             if (dy) {
@@ -498,7 +850,7 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
                 play("CardFlip");
                 swipe_ = -1;
                 swipe_t_ = 0;
-            } else if (dx > 0 || ok || in.hit(SCE_CTRL_RTRIGGER)) {
+            } else if (dx > 0 || ok || (!map_ && in.hit(SCE_CTRL_RTRIGGER))) {
                 if (unlocked(girl_)) {
                     play("RandomMenuSelect" + std::to_string(1 + static_cast<int>(time_ * 1000) % 7));
                     swipe_ = 1;
@@ -512,10 +864,13 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
                 if (swipe_ == 0) c->off_x = std::fabs(c->off_x) < 0.01f ? 0.0f : -c->off_x * 0.7f;
             break;
         }
+        case Map:
+            update_map(dt, dx, dy, ok, back, in.hit(SCE_CTRL_RTRIGGER) || in.hit(SCE_CTRL_TRIANGLE));
+            break;
         case Info:
             if (back || dx < 0) {
                 play("BtnMenuBack");
-                go(Phone);
+                go(from_map_ ? Map : Phone);
             } else if (ok || dx > 0) {
                 play("MenuPressed");
                 go(GameMode);
@@ -535,6 +890,7 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
                 if (prog_.difficulty) *prog_.difficulty = difficulty_;
                 if (prog_.save) prog_.save();
                 chosen_stage_ = girls_.empty() ? -1 : girls_[girl_].stage;
+                if (prog_.last_stage) *prog_.last_stage = chosen_stage_;
                 return Play;
             }
             break;
@@ -553,6 +909,11 @@ void OriginalMenu::draw() {
     float pulse = 1.08f + 0.04f * std::sin(time_ * 6.28f);
     auto highlight = [&](const std::string &path, bool sel) {
         if (UiNode *b = n(path)) {
+            if (ui_.has_select_fx(b)) {
+                // the original's look: selection sprite and a 15 % bigger text
+                ui_.select(b, sel);
+                return;
+            }
             b->scale = sel ? pulse : 1.0f;
             b->tint = sel ? C_WHITE : C_DIM;
         }

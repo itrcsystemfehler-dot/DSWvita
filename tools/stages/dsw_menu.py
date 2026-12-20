@@ -222,6 +222,12 @@ class Dumper:
                 m = asset_name(self.idx, doc.get("m_Material"))
                 if m:
                     e["material"] = m
+                    if sn == "Image" and not e.get("sprite"):
+                        # an Image without sprite shows its material's main texture
+                        _, _, tg = self.idx.material_texture(doc.get("m_Material"))
+                        tk = self.idx.texture_key(tg, self.names) if tg else None
+                        if tk:
+                            e["mtex"] = tk
                 if doc.get("m_RaycastTarget") == 0:
                     e["raycast"] = False
             elif sn == "Text":
@@ -451,10 +457,52 @@ def find(export, name):
 
 # ------------------------------------------------------------ compact output
 
-# Subtrees the Vita menu does not use (world map mode, hidden debug parts).
-SKIP_NODES = {"GirlSelect_Map", "OtherGamesLinks", "Particles_MenuStart", "Particles_LevelSelect",
+# Subtrees the Vita menu does not use (links, particles, hidden debug parts).
+SKIP_NODES = {"OtherGamesLinks", "Particles_MenuStart", "Particles_LevelSelect",
               "Graphics", "GirlsSelector", "GirlsSelector_Horizontal"}
 FONTS = ("upheavtt", "YeahPapa", "MAGNETOB", "PressStart2P-Regular", "Blogger_Sans-Medium")
+
+
+# Materials whose look comes from a shader effect: their texture alone looks wrong.
+EFFECT_MATERIALS = ("Prismatic", "Distortion", "Glitch", "Blur", "KOBOLD")
+
+
+def ref_path(v):
+    """scene reference -> path for Ui::find ("MainMenu/...", "UnlockGirl/...")"""
+    r = v.get("ref") if isinstance(v, dict) else None
+    if not isinstance(r, str):
+        return None
+    for pre in ("Canvas/Menu/", "Canvas/Objects_Moving/Events/"):
+        if r.startswith(pre):
+            return r[len(pre):]
+    return None
+
+
+def sprite_list(lst):
+    return [(x.get("sprite") or "") if isinstance(x, dict) else "" for x in (lst or [])]
+
+
+def script_fx(o, t, fl):
+    """the small script driven animations of the menu -> keys the engine plays"""
+    if t == "ShootSpriteChanger" and fl.get("shootSprite"):
+        o["frames"] = {"dt": fl.get("timeChange", 0.1), "loop": fl.get("loop", 1),
+                       "hide": fl.get("disableOnEnd", 0), "sp": sprite_list(fl.get("shootSprite"))}
+    elif t == "ImageLerpColor" and isinstance(fl.get("gradient"), dict):
+        g = fl["gradient"]
+        o["lerp"] = {"ck": g.get("color_keys") or [], "ak": g.get("alpha_keys") or [],
+                     "d": fl.get("duration", 1), "loop": fl.get("isLoop", 1)}
+    elif t == "BtnAnimations_ScaleCurve":
+        mx, my = fl.get("minMaxX") or [1, 1], fl.get("minMaxY") or [1, 1]
+        o["bscale"] = [mx[-1], my[-1]]
+        tp = ref_path(fl.get("transf"))
+        if tp:
+            o["bscale_to"] = tp
+    elif t == "BtnAnimations_Sprite":
+        o["bsprite"] = {"to": ref_path(fl.get("imgSprite")), "sp": sprite_list(fl.get("sprites"))}
+    elif t == "BtnAnimations_Color" and fl.get("colors"):
+        o["bcolor"] = {"to": ref_path(fl.get("imgSprite")), "c": fl.get("colors")}
+    elif t == "UiMiddlePrismAnim":
+        o["uv"] = fl.get("v2Speed") or [0, 0]
 
 
 def compact(n):
@@ -465,13 +513,14 @@ def compact(n):
     if "ParticleSystem" in types:
         return None
     o = {"n": n.get("n")}
+    mtex = None
     if n.get("on") is False:
         o["on"] = 0
     rt = n.get("rt")
     if rt:
         o["p"] = rt.get("pos", [0, 0])
         o["s"] = rt.get("size", [0, 0])
-        if rt.get("amin") != rt.get("amax"):
+        if rt.get("amin") != rt.get("amax") or rt.get("amin") not in (None, [0.5, 0.5]):
             o["am"] = [rt.get("amin"), rt.get("amax")]
         if rt.get("pivot"):
             o["pv"] = rt["pivot"]
@@ -487,6 +536,8 @@ def compact(n):
         t = c.get("type")
         if t == "Image" and c.get("enabled", True):
             o["img"] = c.get("sprite") or ""
+            if not o["img"] and c.get("mtex"):
+                mtex = (c["mtex"], c.get("material") or "")
             if c.get("color"):
                 o["col"] = c["color"]
             if c.get("fill"):
@@ -509,6 +560,21 @@ def compact(n):
                 o.pop("img", None)
         elif t == "Button":
             o["btn"] = 1
+            nav = {k[0]: ref_path({"ref": v}) for k, v in (c.get("navTo") or {}).items()}
+            nav = {k: v for k, v in nav.items() if v}
+            if nav:
+                o["nav"] = nav   # explicit neighbours (u/d/l/r), used on the world map
+        elif t == "SpriteRenderer" and c.get("enabled", True) and "img" not in o:
+            o["img"] = c.get("sprite") or ""
+            if c.get("color") and c["color"] != [1, 1, 1, 1]:
+                o["col"] = c["color"]
+            o["sr"] = 1
+        elif t == "Animator" and c.get("controller"):
+            o["anim"] = c["controller"]
+        elif c.get("fields") and c.get("enabled", True):
+            script_fx(o, t, c["fields"])
+    if mtex and o.get("img") == "" and ("uv" in o or not any(k in mtex[1] for k in EFFECT_MATERIALS)):
+        o["img"] = mtex[0]   # material texture; with "uv" the engine scrolls it
     if "mask" in o and "img" in o and o["img"] == "":
         o.pop("img")
     ch = [x for x in (compact(c) for c in n.get("ch", [])) if x]
@@ -555,7 +621,9 @@ def main():
                                                                   "animators": dm.controllers})
         d.dump_json(os.path.join(a.debug, "menu_summary.json"), {"girls": girls})
 
-    menu = {"format": 1, "girls": girls, "nodes": {}}
+    menu = {"format": 1, "girls": girls, "nodes": {},
+            "animators": {v["name"]: v for v in dm.controllers.values()},
+            "clips": anims.clips}
     for path in ("Canvas/Menu/MainMenu", "Canvas/Objects_Moving/Events/UnlockGirl"):
         node = find_node(tree, path)
         if node is None:

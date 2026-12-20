@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 
 #include <vita2d.h>
 
@@ -44,6 +45,7 @@ void read_node(const Json &j, UiNode &n) {
     n.py = f(j["p"][1]);
     n.w = f(j["s"][0]);
     n.h = f(j["s"][1]);
+    n.rect = j.has("s");
     if (j.has("am")) {
         n.amin_x = f(j["am"][0][0], 0.5f);
         n.amin_y = f(j["am"][0][1], 0.5f);
@@ -86,10 +88,100 @@ void read_node(const Json &j, UiNode &n) {
             n.text.outline_color = json_color(t["o"], 0xFF000000);
         }
     }
+    n.anim = j["anim"].str();
+    if (j.has("frames")) {
+        const Json &fr = j["frames"];
+        for (const Json &sp : fr["sp"].items()) n.frames.push_back(sp.str());
+        n.frame_dt = std::max(0.01f, f(fr["dt"], 0.1f));
+        n.frame_loop = fr["loop"].integer(1) != 0;
+        n.frame_hide = fr["hide"].integer(0) != 0;
+    }
+    if (j.has("lerp")) {
+        const Json &l = j["lerp"];
+        for (const Json &k : l["ck"].items())
+            n.lerp_c.push_back({f(k[0]), f(k[1], 1), f(k[2], 1), f(k[3], 1)});
+        for (const Json &k : l["ak"].items()) n.lerp_a.push_back({f(k[0]), f(k[1], 1)});
+        n.lerp_d = f(l["d"], 1);
+        n.lerp_loop = l["loop"].integer(1) != 0;
+    }
+    if (j.has("bscale")) {
+        n.bscale_x = f(j["bscale"][0], 1);
+        n.bscale_y = f(j["bscale"][1], 1);
+        n.bscale_to = j["bscale_to"].str();
+    }
+    if (j.has("bsprite")) {
+        n.bsprite_to = j["bsprite"]["to"].str();
+        for (const Json &sp : j["bsprite"]["sp"].items()) n.bsprite.push_back(sp.str());
+    }
+    if (j.has("bcolor")) {
+        n.bcolor_to = j["bcolor"]["to"].str();
+        for (const Json &c : j["bcolor"]["c"].items()) n.bcolor.push_back(json_color(c));
+    }
+    if (j.has("uv")) {
+        n.uv_x = f(j["uv"][0]);
+        n.uv_y = f(j["uv"][1]);
+    }
+    for (const auto &kv : j["nav"].members())
+        if (!kv.first.empty()) n.nav[kv.first[0]] = kv.second.str();
+    n.base_kx = n.kx;
+    n.base_ky = n.ky;
     for (const Json &c : j["ch"].items()) {
         n.children.emplace_back();
         read_node(c, n.children.back());
     }
+}
+
+void read_curve(const Json &keys, int col, UiCurve &c) {
+    for (const Json &k : keys.items()) {
+        const Json &v = k[static_cast<size_t>(col)];
+        if (v.is_null()) continue;
+        c.t.push_back(f(k[0]));
+        c.v.push_back(f(v));
+    }
+}
+
+void read_hermite(const Json &keys, UiCurve &c) {
+    c = UiCurve();
+    for (const Json &k : keys.items()) {
+        if (k[1].is_null()) continue;
+        c.t.push_back(f(k[0]));
+        c.v.push_back(f(k[1]));
+        // a missing slope is Unity's infinite slope: hold the value
+        c.in.push_back(k[2].is_null() ? NAN : f(k[2]));
+        c.out.push_back(k[3].is_null() ? NAN : f(k[3]));
+    }
+    c.hermite = true;
+}
+
+void read_track(const std::string &path, const Json &j, UiClip::Track &t) {
+    t.path = path;
+    const Json &pos = j.has("pos") ? j["pos"] : j["lpos"];
+    read_curve(pos, 1, t.x);
+    read_curve(pos, 2, t.y);
+    const Json &cv = j["curves"];
+    if (cv.has("x")) read_hermite(cv["x"], t.x);
+    if (cv.has("y")) read_hermite(cv["y"], t.y);
+    read_curve(j["rot"], 1, t.rot);
+    if (cv.has("rot")) read_hermite(cv["rot"], t.rot);
+    read_curve(j["scale"], 1, t.sx);
+    read_curve(j["scale"], 2, t.sy);
+    const Json &col = j["color"];
+    read_curve(col["r"], 1, t.r);
+    read_curve(col["g"], 1, t.g);
+    read_curve(col["b"], 1, t.b);
+    read_curve(col["a"], 1, t.a);
+    read_curve(col["alpha"], 1, t.alpha);
+    read_curve(col["fill"], 1, t.fill);
+    read_curve(col["w"], 1, t.w);
+    read_curve(col["h"], 1, t.h);
+    read_curve(j["active"], 1, t.active);
+    for (const Json &k : j["sprites"].items())
+        if (!k[1].is_null()) t.sprites.push_back({f(k[0]), k[1].str()});
+}
+
+float ease_out(float t) {
+    t = std::min(1.0f, std::max(0.0f, t));
+    return 1 - (1 - t) * (1 - t);
 }
 
 void link(UiNode &n, UiNode *parent) {
@@ -117,6 +209,32 @@ std::string plain(const std::string &s) {
 }
 
 }  // namespace
+
+// ------------------------------------------------------------------ curves
+
+float UiCurve::eval(float time) const {
+    if (t.empty()) return 0;
+    if (time <= t.front()) return v.front();
+    if (time >= t.back()) return v.back();
+    size_t i = 1;
+    while (i < t.size() && t[i] < time) i++;
+    float t0 = t[i - 1], t1 = t[i], v0 = v[i - 1], v1 = v[i];
+    float dt = t1 - t0;
+    if (dt <= 0) return v1;
+    float u = (time - t0) / dt;
+    if (!hermite) return v0 + (v1 - v0) * u;
+    float o0 = out[i - 1], i1 = in[i];
+    if (std::isnan(o0) || std::isnan(i1)) return v0;
+    float u2 = u * u, u3 = u2 * u;
+    return (2 * u3 - 3 * u2 + 1) * v0 + (u3 - 2 * u2 + u) * o0 * dt + (-2 * u3 + 3 * u2) * v1 + (u3 - u2) * i1 * dt;
+}
+
+float UiCurve::step(float time) const {
+    if (t.empty()) return 0;
+    float out_v = v.front();
+    for (size_t i = 0; i < t.size() && t[i] <= time + 1e-4f; i++) out_v = v[i];
+    return out_v;
+}
 
 // ------------------------------------------------------------------ nodes
 
@@ -168,6 +286,49 @@ bool Ui::load(const std::string &path, std::string &error) {
         read_node(kv.second, roots_.back());
     }
     for (UiNode &r : roots_) link(r, nullptr);
+    clips_.clear();
+    for (const auto &kv : j["clips"].members()) {
+        UiClip &c = clips_[kv.first];
+        c.length = f(kv.second["length"]);
+        c.loop = kv.second["loop"].boolean(false) || kv.second["loop"].integer(0) != 0;
+        for (const auto &tr : kv.second["tracks"].members()) {
+            c.tracks.emplace_back();
+            read_track(tr.first, tr.second, c.tracks.back());
+        }
+        for (const Json &e : kv.second["events"].items()) c.events.push_back({f(e[0]), e[1].str()});
+    }
+    ctrls_.clear();
+    for (const auto &kv : j["animators"].members()) {
+        UiController &c = ctrls_[kv.first];
+        c.name = kv.first;
+        c.start = kv.second["default"].str();
+        auto read_trans = [](const Json &list, std::vector<UiController::Trans> &out) {
+            for (const Json &t : list.items()) {
+                UiController::Trans x;
+                x.to = t["to"].str();
+                for (const Json &o : t["on"].items()) x.on.push_back(o.str());
+                if (!x.to.empty() && x.to != "<exit>") out.push_back(x);
+            }
+        };
+        for (const auto &st : kv.second["states"].members()) {
+            UiController::State &s2 = c.states[st.first];
+            s2.clip = st.second["clips"][0].str();
+            s2.speed = f(st.second["speed"], 1);
+            read_trans(st.second["trans"], s2.trans);
+        }
+        read_trans(kv.second["any_state"], c.any);
+    }
+    std::function<void(UiNode &)> bind = [&](UiNode &n) {
+        if (!n.anim.empty()) {
+            auto it = ctrls_.find(n.anim);
+            if (it != ctrls_.end()) n.ctrl = &it->second;
+        }
+        for (UiNode &c : n.children) bind(c);
+    };
+    for (UiNode &r : roots_) bind(r);
+    set_auto(auto_);
+    log_printf("menu: %u clips, %u animators", static_cast<unsigned>(clips_.size()),
+               static_cast<unsigned>(ctrls_.size()));
     log_printf("menu: %u trees, %u girls", static_cast<unsigned>(roots_.size()),
                static_cast<unsigned>(girls_.size()));
     return !roots_.empty();
@@ -192,12 +353,16 @@ const Texture *Ui::tex(const std::string &name) {
 Ui::Xf Ui::child_xf(const Xf &p, UiNode *pn, UiNode *n) {
     // RectTransform: the anchor point inside the parent's rect plus the
     // anchored position gives the pivot; the centre follows from the pivot.
+    // (p is the parent's centre, so anchors count from the middle.)
     float lx = n->px + n->off_x, ly = n->py + n->off_y;
-    if (pn) {
+    if (pn && !n->rect) {
+        lx += (pn->pivot_x - 0.5f) * pn->w;
+        ly += (pn->pivot_y - 0.5f) * pn->h;
+    } else if (pn) {
         float ax = n->amin_x + (n->amax_x - n->amin_x) * n->pivot_x;
         float ay = n->amin_y + (n->amax_y - n->amin_y) * n->pivot_y;
-        lx += (ax - pn->pivot_x) * pn->w;
-        ly += (ay - pn->pivot_y) * pn->h;
+        lx += (ax - 0.5f) * pn->w;
+        ly += (ay - 0.5f) * pn->h;
     }
     lx += (0.5f - n->pivot_x) * n->w * n->kx;
     ly += (0.5f - n->pivot_y) * n->h * n->ky;
@@ -247,13 +412,26 @@ void Ui::draw_rec(UiNode *n, const Xf &xf, float vx, float vy) {
     float reach = std::max(aw, ah) * 0.75f + 4;
     bool visible = !(cx + reach < 0 || cx - reach > SCREEN_W || cy + reach < 0 || cy - reach > SCREEN_H);
 
-    if (visible && n->has_image && !n->mask) {
+    // a Mask shows its own graphic only when menu.json kept its sprite
+    if (visible && n->has_image && (!n->mask || !n->sprite.empty())) {
         unsigned col = with_alpha(mul_color(n->color, n->tint), xf.alpha);
         const Texture *t = tex(n->sprite);
         if (t && t->w > 0 && t->h > 0) {
             float scx = w / t->w, scy = h / t->h;
             float amount = n->fill_x >= 0 ? n->fill_x : -1;
-            if (amount >= 0) {
+            if (n->uv_x != 0 || n->uv_y != 0) {
+                // scrolling material texture (UiMiddlePrismAnim): 3 tiles high,
+                // one tile per second
+                const int tiles = 3;
+                float th = ah / tiles;
+                float off = n->uv_t * n->uv_y / tiles;
+                off -= std::floor(off);
+                clip_push(cx - aw / 2, cy - ah / 2, aw, ah);
+                for (int i = 0; i <= tiles; i++)
+                    vita2d_draw_texture_tint_scale(t->tex, cx - aw / 2, cy - ah / 2 + (i - off) * th, aw / t->w,
+                                                   th / t->h, col);
+                clip_pop();
+            } else if (amount >= 0) {
                 amount = std::min(1.0f, amount);
                 vita2d_draw_texture_tint_part_scale(t->tex, cx - aw / 2, cy - ah / 2, 0, 0, t->w * amount, t->h,
                                                     std::fabs(scx), std::fabs(scy), col);
@@ -265,6 +443,17 @@ void Ui::draw_rec(UiNode *n, const Xf &xf, float vx, float vy) {
             draw::rect(cx - aw / 2, cy - ah / 2, fw, ah, col);
         }
     }
+#ifdef UI_TRACE
+    if (visible && n->has_image && !n->sprite.empty())
+        std::printf("IMG|%s|%s|%.1f|%.1f|%.1f|%.1f|%.1f|%.2f\n", n->name.c_str(), n->sprite.c_str(), cx, cy, w, h, xf.rot,
+                    xf.alpha * ((n->color >> 24) & 0xFF) / 255.0f);
+    if (visible && n->has_text && !n->text.text.empty()) {
+        std::string one = plain(n->text.text);
+        std::replace(one.begin(), one.end(), '\n', ' ');
+        std::printf("TXT|%s|%s|%.1f|%.1f|%.1f|%.1f|%.1f|%.2f\n", n->name.c_str(), one.c_str(), cx, cy, w, h, xf.rot,
+                    xf.alpha);
+    }
+#endif
     if (visible && n->has_text && !n->text.text.empty()) {
         const UiText &t = n->text;
         float size = t.size * std::fabs(xf.sy) * PX;
@@ -272,7 +461,279 @@ void Ui::draw_rec(UiNode *n, const Xf &xf, float vx, float vy) {
         unsigned ocol = with_alpha(t.outline_color, xf.alpha * ((t.outline_color >> 24) & 0xFF) / 255.0f);
         text(t.font, size, cx - aw / 2, cy - ah / 2, aw, ah, t.align, col, t.text, t.outline, ocol, !t.overflow);
     }
+    bool clip = n->mask && std::fabs(xf.rot) < 0.5f;
+    if (clip) clip_push(cx - aw / 2, cy - ah / 2, aw, ah);
     for (UiNode &c : n->children) draw_rec(&c, child_xf(xf, n, &c), vx, vy);
+    if (clip) clip_pop();
+}
+
+// Nested axis aligned clip rectangles (uGUI Mask / RectMask2D).
+void Ui::clip_push(float x, float y, float w, float h) {
+    Clip c{x, y, x + w, y + h};
+    if (!clips_stack_.empty()) {
+        const Clip &p = clips_stack_.back();
+        c.x0 = std::max(c.x0, p.x0);
+        c.y0 = std::max(c.y0, p.y0);
+        c.x1 = std::min(c.x1, p.x1);
+        c.y1 = std::min(c.y1, p.y1);
+    }
+    clips_stack_.push_back(c);
+    apply_clip_rect();
+}
+
+void Ui::clip_pop() {
+    if (!clips_stack_.empty()) clips_stack_.pop_back();
+    apply_clip_rect();
+}
+
+void Ui::apply_clip_rect() {
+    if (clips_stack_.empty()) {
+        vita2d_disable_clipping();
+        return;
+    }
+    const Clip &c = clips_stack_.back();
+    int x0 = std::max(0, static_cast<int>(c.x0)), y0 = std::max(0, static_cast<int>(c.y0));
+    int x1 = std::min(SCREEN_W, static_cast<int>(c.x1 + 0.999f)), y1 = std::min(SCREEN_H, static_cast<int>(c.y1 + 0.999f));
+    if (x1 <= x0 || y1 <= y0) x1 = x0 + 1, y1 = y0 + 1;  // nothing visible
+    vita2d_enable_clipping();
+    vita2d_set_clip_rectangle(x0, y0, x1, y1);
+}
+
+// ---------------------------------------------------------------- effects
+
+UiNode *Ui::resolve(const std::string &path) {
+    if (path.empty()) return nullptr;
+    auto it = cache_.find(path);
+    if (it != cache_.end()) return it->second;
+    UiNode *x = find(path);
+    cache_[path] = x;
+    return x;
+}
+
+void Ui::set_auto(const std::vector<std::string> &controllers) {
+    auto_ = controllers;
+    std::function<void(UiNode &)> mark = [&](UiNode &n) {
+        n.anim_auto = n.ctrl && std::find(auto_.begin(), auto_.end(), n.ctrl->name) != auto_.end();
+        for (UiNode &c : n.children) mark(c);
+    };
+    for (UiNode &r : roots_) mark(r);
+}
+
+void Ui::set_state(UiNode *n, const std::string &state) {
+    n->state = state;
+    n->anim_t = 0;
+    if (!n->ctrl) return;
+    auto st = n->ctrl->states.find(state);
+    if (st == n->ctrl->states.end()) return;
+    auto c = clips_.find(st->second.clip);
+    if (c != clips_.end() && st->second.speed < 0) n->anim_t = c->second.length;
+}
+
+bool Ui::trigger(UiNode *n, const std::string &name) {
+    if (!n || !n->ctrl) return false;
+    auto match = [&](const std::vector<UiController::Trans> &list) -> bool {
+        for (const UiController::Trans &t : list)
+            if (std::find(t.on.begin(), t.on.end(), name) != t.on.end()) {
+                set_state(n, t.to);
+                return true;
+            }
+        return false;
+    };
+    if (match(n->ctrl->any)) return true;
+    auto st = n->ctrl->states.find(n->state);
+    return st != n->ctrl->states.end() && match(st->second.trans);
+}
+
+void Ui::select(UiNode *n, bool on) {
+    if (n) n->selected = on;
+}
+
+void Ui::world_pos(UiNode *n, float &x, float &y) {
+    Xf w = world(n);
+    x = w.x;
+    y = w.y;
+}
+
+void Ui::to_local(UiNode *parent, float wx, float wy, float &lx, float &ly) {
+    Xf p = world(parent);
+    lx = p.sx != 0 ? (wx - p.x) / p.sx : 0;
+    ly = p.sy != 0 ? (wy - p.y) / p.sy : 0;
+}
+
+namespace {
+
+void set_channel(unsigned &c, int i, float v) {
+    unsigned b = static_cast<unsigned>(std::min(1.0f, std::max(0.0f, v)) * 255.0f + 0.5f);
+    c = (c & ~(0xFFu << (i * 8))) | (b << (i * 8));
+}
+
+}  // namespace
+
+void Ui::apply_clip(UiNode *n, const UiClip &c, float t) {
+    for (const UiClip::Track &tr : c.tracks) {
+        UiNode *x = tr.path.empty() ? n : n->find(tr.path);
+        if (!x) continue;
+        if (!tr.x.empty()) x->px = tr.x.eval(t);
+        if (!tr.y.empty()) x->py = tr.y.eval(t);
+        if (!tr.sx.empty()) x->kx = tr.sx.eval(t);
+        if (!tr.sy.empty()) x->ky = tr.sy.eval(t);
+        if (!tr.rot.empty()) x->rot = tr.rot.eval(t);
+        if (!tr.w.empty()) x->w = tr.w.eval(t);
+        if (!tr.h.empty()) x->h = tr.h.eval(t);
+        if (!tr.alpha.empty()) x->alpha = tr.alpha.eval(t);
+        if (!tr.fill.empty()) x->fill_x = tr.fill.eval(t);
+        const UiCurve *ch[4] = {&tr.r, &tr.g, &tr.b, &tr.a};
+        for (int i = 0; i < 4; i++) {
+            if (ch[i]->empty()) continue;
+            float v = ch[i]->eval(t);
+            set_channel(x->color, i, v);
+            if (x->has_text) set_channel(x->text.color, i, v);
+            x->explicit_color = true;
+        }
+        if (!tr.active.empty()) x->on = tr.active.step(t) > 0.5f;
+        if (!tr.sprites.empty()) {
+            const std::string *sp = &tr.sprites.front().second;
+            for (const auto &k : tr.sprites)
+                if (k.first <= t + 1e-4f) sp = &k.second;
+            if (!sp->empty()) {
+                x->sprite = *sp;
+                x->has_image = true;
+            }
+        }
+    }
+}
+
+void Ui::update(UiNode *root, float dt) {
+    frame_++;
+    if (!root) return;
+    for (UiNode *p = root->parent; p; p = p->parent)
+        if (!p->on) return;
+    update_rec(root, dt);
+}
+
+void Ui::update_rec(UiNode *n, float dt) {
+    if (!n->on) return;
+    bool fresh = n->seen + 1 != frame_;  // (re)enabled: effects start again
+    n->seen = frame_;
+
+    if (n->ctrl) {
+        if (fresh) {
+            set_state(n, n->anim_auto ? n->ctrl->start : std::string());
+            n->sel_anim = -1;
+        }
+        int want = n->selected ? 1 : 0;
+        if (n->sel_anim != want && (n->anim_auto || n->selected)) {
+            n->sel_anim = want;
+            trigger(n, want ? "Highlighted" : "Normal");
+        }
+        auto st = n->ctrl->states.find(n->state);
+        auto cl = st == n->ctrl->states.end() ? clips_.end() : clips_.find(st->second.clip);
+        if (cl != clips_.end()) {
+            const UiClip &c = cl->second;
+            float speed = st->second.speed;
+            float prev = n->anim_t;
+            n->anim_t += dt * speed;
+            bool ended = false;
+            if (c.loop && c.length > 0) {
+                n->anim_t = std::fmod(n->anim_t, c.length);
+                if (n->anim_t < 0) n->anim_t += c.length;
+            } else if (n->anim_t >= c.length || n->anim_t <= 0) {
+                n->anim_t = std::min(c.length, std::max(0.0f, n->anim_t));
+                ended = speed > 0 ? n->anim_t >= c.length : n->anim_t <= 0;
+            }
+            bool hide = false;
+            if (speed > 0)
+                for (const auto &e : c.events)
+                    if (e.first > prev && e.first <= n->anim_t + 1e-4f && e.second == "DisableThis") hide = true;
+            apply_clip(n, c, n->anim_t);
+            if (hide) n->on = false;
+            if (ended)
+                for (const UiController::Trans &t : st->second.trans)
+                    if (t.on.empty()) {
+                        set_state(n, t.to);
+                        break;
+                    }
+        }
+    }
+    if (!n->frames.empty()) {
+        if (fresh) n->frame_t = 0;
+        n->frame_t += dt;
+        size_t i = static_cast<size_t>(n->frame_t / n->frame_dt);
+        if (i >= n->frames.size()) {
+            if (n->frame_loop) {
+                i %= n->frames.size();
+            } else {
+                i = n->frames.size() - 1;
+                if (n->frame_hide) n->on = false;
+            }
+        }
+        if (!n->frames[i].empty()) {
+            n->sprite = n->frames[i];
+            n->has_image = true;
+        }
+    }
+    if (!n->lerp_c.empty() && n->lerp_d > 0 && n->has_image) {
+        if (fresh) n->lerp_t = 0;
+        n->lerp_t += dt;
+        float u = n->lerp_t / n->lerp_d;
+        u = n->lerp_loop ? u - std::floor(u) : std::min(1.0f, u);
+        // Unity Gradient (blend mode): colour and alpha keys separately
+        const auto &ck = n->lerp_c;
+        UiNode::ColorKey c = ck.back();
+        if (u <= ck.front().t) c = ck.front();
+        for (size_t i = 1; i < ck.size(); i++)
+            if (u >= ck[i - 1].t && u <= ck[i].t) {
+                float d = ck[i].t - ck[i - 1].t, k = d > 0 ? (u - ck[i - 1].t) / d : 1;
+                c = {u, ck[i - 1].r + (ck[i].r - ck[i - 1].r) * k, ck[i - 1].g + (ck[i].g - ck[i - 1].g) * k,
+                     ck[i - 1].b + (ck[i].b - ck[i - 1].b) * k};
+                break;
+            }
+        float a = 1;
+        const auto &ak = n->lerp_a;
+        if (!ak.empty()) {
+            a = u <= ak.front().first ? ak.front().second : ak.back().second;
+            for (size_t i = 1; i < ak.size(); i++)
+                if (u >= ak[i - 1].first && u <= ak[i].first) {
+                    float d = ak[i].first - ak[i - 1].first, k = d > 0 ? (u - ak[i - 1].first) / d : 1;
+                    a = ak[i - 1].second + (ak[i].second - ak[i - 1].second) * k;
+                    break;
+                }
+        }
+        set_channel(n->color, 0, c.r);
+        set_channel(n->color, 1, c.g);
+        set_channel(n->color, 2, c.b);
+        set_channel(n->color, 3, a);
+        n->explicit_color = true;
+    }
+    if (n->bscale_x > 0 || !n->bsprite.empty() || !n->bcolor.empty()) {
+        // BtnAnimations_*: grows in 0.17 s (ease out) when selected, back at once
+        n->sel_t = n->selected ? std::min(1.0f, n->sel_t + dt / 0.17f) : 0.0f;
+        if (n->bscale_x > 0) {
+            UiNode *t = n->bscale_to.empty() ? n : resolve(n->bscale_to);
+            if (t) {
+                float e = ease_out(n->sel_t);
+                t->kx = t->base_kx + (n->bscale_x - t->base_kx) * e;
+                t->ky = t->base_ky + (n->bscale_y - t->base_ky) * e;
+            }
+        }
+        size_t idx = n->selected ? 1 : 0;
+        if (idx < n->bsprite.size() && !n->bsprite[idx].empty()) {
+            UiNode *t = n->bsprite_to.empty() ? n : resolve(n->bsprite_to);
+            if (t) {
+                t->sprite = n->bsprite[idx];
+                t->has_image = true;
+            }
+        }
+        if (idx < n->bcolor.size()) {
+            UiNode *t = n->bcolor_to.empty() ? n : resolve(n->bcolor_to);
+            if (t) {
+                t->color = n->bcolor[idx];
+                t->explicit_color = true;
+            }
+        }
+    }
+    if (n->uv_x != 0 || n->uv_y != 0) n->uv_t += dt;
+    for (UiNode &c : n->children) update_rec(&c, dt);
 }
 
 // ------------------------------------------------------------------ fonts
