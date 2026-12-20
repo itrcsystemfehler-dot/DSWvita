@@ -1,6 +1,6 @@
 // The menus of the original game, drawn from its own layout (menu.json):
-// main menu, options, credits, the phone ("swipe") girl selection, the
-// girl's info page and the game mode (difficulty) choice.
+// main menu, options, credits, the world map and the phone ("swipe") girl
+// selection, the girl's info page and the game mode (difficulty) choice.
 #pragma once
 
 #include <functional>
@@ -19,6 +19,8 @@ struct MenuProgress {
     std::vector<int> *cloth = nullptr;  // percent
     int *difficulty = nullptr;
     float *music_volume = nullptr, *sound_volume = nullptr;
+    int *tinder = nullptr;      // 1: phone ("tinder") girl selection, 0: world map (default)
+    int *last_stage = nullptr;  // stage played last, -1: none
     std::function<void()> save;
     std::function<void()> reset_save;
     std::function<bool(int)> stage_exists;          // stage_N.json is there
@@ -42,10 +44,10 @@ public:
     int chosen_difficulty() const { return difficulty_; }
 
 private:
-    enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Info, GameMode };
+    enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Map, Info, GameMode };
     struct Girl {
         int stage = 0;
-        std::string name, card_name, logo, job, blood, tags, description;
+        std::string name, map_name, card_name, logo, job, blood, tags, description;
         int stars_needed = 0;
         bool bonus = false, dlc = false;
     };
@@ -72,6 +74,32 @@ private:
     float info_fade_ = 0;
     float nav_cool_ = 0;
     float last_lx_ = 0, last_ly_ = 0;
+
+    // world map (GirlSelect_Map): the bear drives along the map's buttons
+    struct World {
+        UiNode *node = nullptr, *start = nullptr, *next = nullptr;
+        std::vector<UiNode *> buttons;
+    };
+    World worlds_[2];
+    int world_ = 0;
+    UiNode *map_ = nullptr, *map_sel_ = nullptr, *bear_at_ = nullptr;
+    UiNode *ms_ = nullptr, *bear_ = nullptr, *bear_move_ = nullptr, *bear_stop_ = nullptr, *bear_go_ = nullptr;
+    std::vector<UiNode *> bear_path_;
+    bool bear_moving_ = false, from_map_ = false;
+    float map_scroll_ = 0;
+    float toggle_cool_ = 0;
+    std::map<UiNode *, int> map_girl_;  // avatar button -> girl index
+
+    void setup_map();
+    void enter_map(bool jump);
+    void map_select(UiNode *b);
+    bool map_valid(UiNode *b) const;
+    void map_point(UiNode *b, float &x, float &y);
+    std::vector<UiNode *> map_route(UiNode *from, UiNode *to);
+    void update_map(float dt, int dx, int dy, bool ok, bool back, bool toggle);
+    void show_world(int w);
+    void place_map();
+    void fade(UiNode *node, bool on);
 
     UiNode *root_ = nullptr;
     UiNode *n(const std::string &path);  // below MainMenu, logs a missing path once

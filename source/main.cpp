@@ -52,6 +52,8 @@ struct SaveData {
     std::vector<int> rail_cloth = std::vector<int>(kRailStages, 0);
     std::vector<bool> rail_cleared = std::vector<bool>(kRailStages, false);
     int difficulty = 2;
+    int tinder = 0;       // 1: phone girl selection, 0: world map
+    int last_stage = -1;  // stage played last (the bear waits there)
 
     void load(size_t levels) {
         best.assign(levels, 0);
@@ -67,6 +69,8 @@ struct SaveData {
             cleared[i] = j["cleared"][i].boolean(false);
         }
         difficulty = j["difficulty"].integer(difficulty);
+        tinder = j["is_tinder"].integer(0);
+        last_stage = j["last_stage"].integer(-1);
         for (int i = 0; i < kRailStages; i++) {
             rail_best[i] = j["rail_best"][i].integer(0);
             rail_stars[i] = j["rail_stars"][i].integer(0);
@@ -86,6 +90,8 @@ struct SaveData {
         j.set("best", b);
         j.set("cleared", c);
         j.set("difficulty", Json::from(static_cast<double>(difficulty)));
+        j.set("is_tinder", Json::from(static_cast<double>(tinder)));
+        j.set("last_stage", Json::from(static_cast<double>(last_stage)));
         Json rb = Json::make_array(), rs = Json::make_array(), rc = Json::make_array(), rl = Json::make_array();
         for (int i = 0; i < kRailStages; i++) {
             rb.push(Json::from(static_cast<double>(rail_best[i])));
@@ -626,6 +632,8 @@ void App::load_original_menu() {
     p.stars = &save_.rail_stars;
     p.cloth = &save_.rail_cloth;
     p.difficulty = &save_.difficulty;
+    p.tinder = &save_.tinder;
+    p.last_stage = &save_.last_stage;
     p.music_volume = &save_.music_volume;
     p.sound_volume = &save_.sound_volume;
     p.save = [this]() { save_.save(); };

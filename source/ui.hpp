@@ -22,6 +22,46 @@ struct UiText {
     bool overflow = false;  // no word wrap
 };
 
+// Key frames of one animated value. Hermite when slopes are known, else
+// linear; step for sprites and on/off.
+struct UiCurve {
+    std::vector<float> t, v, in, out;
+    bool hermite = false;
+    bool empty() const { return t.empty(); }
+    float eval(float time) const;
+    float step(float time) const;
+};
+
+// One animation clip (Unity AnimationClip), tracks addressed by a path
+// below the node that has the Animator.
+struct UiClip {
+    struct Track {
+        std::string path;
+        UiCurve x, y, sx, sy, rot, r, g, b, a, alpha, fill, w, h, active;
+        std::vector<std::pair<float, std::string>> sprites;
+    };
+    float length = 0;
+    bool loop = false;
+    std::vector<Track> tracks;
+    std::vector<std::pair<float, std::string>> events;
+};
+
+// Animator controller: states with one clip, triggered transitions.
+struct UiController {
+    struct Trans {
+        std::string to;
+        std::vector<std::string> on;  // empty: after the clip ends
+    };
+    struct State {
+        std::string clip;
+        float speed = 1;
+        std::vector<Trans> trans;
+    };
+    std::string name, start;
+    std::map<std::string, State> states;
+    std::vector<Trans> any;
+};
+
 struct UiNode {
     std::string name;
     UiNode *parent = nullptr;
@@ -32,6 +72,7 @@ struct UiNode {
     float amin_x = 0.5f, amin_y = 0.5f, amax_x = 0.5f, amax_y = 0.5f;
     float pivot_x = 0.5f, pivot_y = 0.5f;
     float kx = 1, ky = 1, rot = 0;
+    bool rect = true;  // RectTransform; false: plain Transform (sits at the parent's pivot)
     float alpha = 1;  // CanvasGroup
 
     bool has_image = false;
@@ -51,6 +92,39 @@ struct UiNode {
     float fade = 1;              // multiplies the alpha
     unsigned tint = 0xFFFFFFFF;  // multiplies image and text colour
     float fill_x = -1;           // 0..1: draw only the left part (slider fill, bars)
+
+    // effects from menu.json: Animator, ShootSpriteChanger (frames),
+    // ImageLerpColor (lerp), button selection (bscale, bsprite, bcolor),
+    // scrolling texture (uv) and explicit button neighbours (nav)
+    std::string anim;
+    const UiController *ctrl = nullptr;
+    std::string state;
+    float anim_t = 0;
+    bool anim_auto = false;
+    unsigned seen = 0;  // last update the node was active in
+
+    std::vector<std::string> frames;
+    float frame_dt = 0.1f, frame_t = 0;
+    bool frame_loop = true, frame_hide = false;
+
+    struct ColorKey {
+        float t, r, g, b;
+    };
+    std::vector<ColorKey> lerp_c;
+    std::vector<std::pair<float, float>> lerp_a;
+    float lerp_d = 0, lerp_t = 0;
+    bool lerp_loop = true;
+
+    float bscale_x = 0, bscale_y = 0, base_kx = 1, base_ky = 1;
+    std::string bscale_to, bsprite_to, bcolor_to;
+    std::vector<std::string> bsprite;
+    std::vector<unsigned> bcolor;
+    bool selected = false;
+    float sel_t = 0;
+    int sel_anim = -1;
+
+    float uv_x = 0, uv_y = 0, uv_t = 0;
+    std::map<char, std::string> nav;  // 'u', 'd', 'l', 'r' -> path
 
     UiNode *child(const std::string &n);
     // "a/b/c" below this node; nullptr when missing.
@@ -78,6 +152,27 @@ public:
               unsigned color, const std::string &s, bool outline = false, unsigned outline_color = 0xFF000000,
               bool wrap = true);
 
+    // Runs the effects of all active nodes below root.
+    void update(UiNode *root, float dt);
+    // Animator controllers that run by themselves (the rest only on trigger).
+    void set_auto(const std::vector<std::string> &controllers);
+    // Back to the Animator's first state (for a node shown again).
+    void restart(UiNode *node) {
+        if (node && node->ctrl) set_state(node, node->anim_auto ? node->ctrl->start : std::string());
+    }
+    // Fires an Animator trigger on the node; false when nothing reacts.
+    bool trigger(UiNode *node, const std::string &name);
+    // Selected look of a button (scale, sprite, colour, "Highlighted").
+    void select(UiNode *button, bool on);
+    bool has_select_fx(const UiNode *button) const {
+        return button && (button->bscale_x > 0 || !button->bsprite.empty() || !button->bcolor.empty());
+    }
+
+    // Canvas position of a node's centre (world units) and the inverse for
+    // a parent without rotation.
+    void world_pos(UiNode *node, float &x, float &y);
+    void to_local(UiNode *parent, float wx, float wy, float &lx, float &ly);
+
     // Where the node's centre is on screen, and its size in pixels.
     bool screen_rect(UiNode *node, float view_x, float view_y, float &x, float &y, float &w, float &h);
 
@@ -93,6 +188,24 @@ private:
 
     Assets &assets_;
     Json girls_;
+    std::map<std::string, UiClip> clips_;
+    std::map<std::string, UiController> ctrls_;
+    std::vector<std::string> auto_;
+    std::map<std::string, UiNode *> cache_;
+    unsigned frame_ = 0;
+
+    struct Clip {
+        float x0, y0, x1, y1;
+    };
+    std::vector<Clip> clips_stack_;
+    void clip_push(float x, float y, float w, float h);
+    void clip_pop();
+    void apply_clip_rect();
+
+    void update_rec(UiNode *n, float dt);
+    void set_state(UiNode *n, const std::string &state);
+    void apply_clip(UiNode *n, const UiClip &c, float t);
+    UiNode *resolve(const std::string &path);
     std::vector<UiNode> roots_;
     std::map<std::string, std::string> tex_names_;
     std::map<std::string, FontFile> fonts_;

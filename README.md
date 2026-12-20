@@ -104,12 +104,16 @@ Die Stage-Daten liest `dsw_stages.py` aus einem **AssetRipper-Export** des Spiel
 
 Liegt `stages/` auf der
 Vita, nutzt die VPK automatisch die Original-Stages, sonst das alte Zielschießen mit `levels.json`.
-Mit `stages/menu.json` sehen Hauptmenü, Optionen, Credits, die Handy-Auswahl der Mädchen,
-die Info-Seite und die Wahl des Spielmodus aus wie im Original. Neue Mädchen werden wie dort
-über die Summe der Sterne freigeschaltet.
+Mit `stages/menu.json` sehen Hauptmenü, Optionen, Credits, die Weltkarte und die Handy-Auswahl
+der Mädchen, die Info-Seite und die Wahl des Spielmodus aus wie im Original, mit den Animationen
+des Spiels (Animator-Clips, Bildfolgen, Farbverläufe, Auswahlbilder der Buttons). Neue Mädchen
+werden wie dort über die Summe der Sterne freigeschaltet.
 
-Im Menü: Steuerkreuz/Stick wählen, Kreuz bestätigt, Kreis geht zurück. Auf dem Handy wischt
-links (oder L) zum nächsten Mädchen, rechts, Kreuz oder R wählt es. Oben/unten blättert ohne Animation.
+Im Menü: Steuerkreuz/Stick wählen, Kreuz bestätigt, Kreis geht zurück. Die Stage-Auswahl startet
+auf der Weltkarte: der Bär fährt zum gewählten Mädchen, Kreuz bestätigt, sobald er dort steht.
+Der Pfeil neben Arouse-chan führt zur Academy-Karte. R (oder Dreieck) wechselt zwischen Karte und
+Handy, die Wahl wird gespeichert. Auf dem Handy wischt links (oder L) zum nächsten Mädchen,
+rechts oder Kreuz wählt es. Oben/unten blättert ohne Animation.
 
 ### Steuerung (Original-Stages)
 
