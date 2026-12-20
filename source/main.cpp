@@ -283,6 +283,7 @@ void App::run() {
         time_ += dt;
 
         in_.update();
+        assets_.poll();  // pictures decoded in the background become textures
         update(dt);
         SceUInt64 t_update = sceKernelGetProcessTimeWide();
 
