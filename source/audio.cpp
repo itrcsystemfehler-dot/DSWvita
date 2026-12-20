@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <psp2/audioout.h>
+#include <psp2/kernel/cpu.h>
 #include <psp2/kernel/threadmgr.h>
 #include <vorbis/vorbisfile.h>
 
@@ -111,12 +112,19 @@ void mix(int16_t *out) {
     static int mixbuf[GRAIN * 2];
     memset(mixbuf, 0, sizeof(mixbuf));
 
+    // The music belongs to this thread alone: it is opened and decoded
+    // without the lock, so the game thread never waits for Vorbis or the
+    // memory card when it starts a sound effect.
     lock();
-    if (g_music_change) {
+    bool change = g_music_change;
+    std::string next;
+    if (change) {
         g_music_change = false;
-        g_music_path = g_pending_music;
-        open_music(g_music_path);
+        next = g_music_path = g_pending_music;
     }
+    int music_volume = g_music_volume;
+    unlock();
+    if (change) open_music(next);
     if (g_music.open) {
         double step = static_cast<double>(g_music.rate) / OUT_RATE;
         int ch = g_music.channels;
@@ -131,11 +139,12 @@ void mix(int16_t *out) {
             int idx = static_cast<int>(g_music.pos) * ch;
             int l = g_music.buf[idx];
             int r = ch > 1 ? g_music.buf[idx + 1] : l;
-            mixbuf[i * 2] += (l * g_music_volume) >> 8;
-            mixbuf[i * 2 + 1] += (r * g_music_volume) >> 8;
+            mixbuf[i * 2] += (l * music_volume) >> 8;
+            mixbuf[i * 2 + 1] += (r * music_volume) >> 8;
             g_music.pos += step;
         }
     }
+    lock();
     for (Voice &v : g_voices) {
         if (v.sound < 0) continue;
         const std::vector<int16_t> &f = g_sounds[v.sound].frames;
@@ -178,7 +187,8 @@ bool init() {
                                                              SCE_AUDIO_VOLUME_FLAG_R_CH),
                          vols);
     g_running = true;
-    g_thread = sceKernelCreateThread("dsw_audio", audio_thread, 0x10000100, 0x10000, 0, 0, nullptr);
+    // its own CPU core: the game runs on core 0
+    g_thread = sceKernelCreateThread("dsw_audio", audio_thread, 0x10000100, 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_1, nullptr);
     if (g_thread < 0 || sceKernelStartThread(g_thread, 0, nullptr) < 0) {
         log_printf("audio: cannot start thread");
         g_running = false;

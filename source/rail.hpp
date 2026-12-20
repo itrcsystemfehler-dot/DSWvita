@@ -242,6 +242,15 @@ private:
     UiNode *hud_node(const std::string &path);
     std::map<std::string, UiNode *> hud_nodes_;
     void setup_hud();
+
+    // The boss warning of the original (stages/warning.json, WarningBoss_Main):
+    // 5 s at the last waypoint, over the start of the boss fight.
+    std::unique_ptr<Ui> warn_ui_;
+    UiNode *warn_root_ = nullptr, *warn_ = nullptr, *warn_city_ = nullptr;
+    float warn_t_ = -1, warn_x_ = 0, warn_y_ = 0;
+    std::string warn_music_;  // boss music, starts when the warning ends
+    void start_warning();
+    void update_warning(float dt, const Input &in);
     void draw_original_hud();
 
     // helpers

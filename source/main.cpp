@@ -9,7 +9,10 @@
 #include <string>
 #include <vector>
 
+#include <psp2/display.h>
+#include <psp2/kernel/cpu.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
 #include <psp2/rtc.h>
 #include <vita2d.h>
@@ -181,6 +184,15 @@ private:
     void menu_sound() { audio::play_sound(sfx_.menu, 0.6f); }
 
     void update(float dt);
+    void perf(SceUInt64 start, SceUInt64 t_update, SceUInt64 t_draw);
+    void pace();
+    void watch_pace(SceUInt64 start, SceUInt64 end);
+    bool pace30_ = false;
+    int last_vcount_ = 0, pace_frames_ = 0, pace_slow_ = 0, pace_skip_ = 0;
+    SceUInt64 pace_prev_ = 0;
+    Screen pace_screen_ = Screen::Title;
+    SceUInt64 perf_start_ = 0, perf_last_ = 0, perf_max_ = 0, perf_update_ = 0, perf_draw_ = 0;
+    int perf_frames_ = 0, perf_slow_ = 0;
     void draw();
 
     void update_title();
@@ -264,6 +276,7 @@ void App::run() {
 
     SceUInt64 last = sceKernelGetProcessTimeWide();
     while (!quit_) {
+        pace();
         SceUInt64 now = sceKernelGetProcessTimeWide();
         float dt = std::min((now - last) / 1000000.0f, 1.0f / 20.0f);
         last = now;
@@ -271,12 +284,16 @@ void App::run() {
 
         in_.update();
         update(dt);
+        SceUInt64 t_update = sceKernelGetProcessTimeWide();
 
         vita2d_start_drawing();
         vita2d_clear_screen();
         draw();
         vita2d_end_drawing();
+        SceUInt64 t_draw = sceKernelGetProcessTimeWide();
         vita2d_swap_buffers();
+        perf(now, t_update, t_draw);
+        watch_pace(now, t_draw);
     }
 
     audio::shutdown();
@@ -287,6 +304,79 @@ void App::run() {
     delete game_;
     delete rail_game_;
     delete stage_;
+}
+
+// Every 10 seconds the log gets a line about the frame rate: frames per
+// second, the slowest frame, frames that missed 60 fps, and how long the game
+// logic (update) and building the frame for the GPU (draw) took on average.
+void App::perf(SceUInt64 start, SceUInt64 t_update, SceUInt64 t_draw) {
+    if (perf_start_ == 0) perf_start_ = start;
+    if (perf_last_ != 0) {
+        SceUInt64 frame = start - perf_last_;
+        perf_max_ = std::max(perf_max_, frame);
+        if (frame > 18000) perf_slow_++;
+    }
+    perf_last_ = start;
+    perf_frames_++;
+    perf_update_ += t_update - start;
+    perf_draw_ += t_draw - t_update;
+    SceUInt64 span = start - perf_start_;
+    if (span < 10000000) return;
+    double n = static_cast<double>(perf_frames_);
+    log_printf("perf: %.1f fps, slowest frame %.1f ms, %d frames over 18 ms, update %.2f ms, draw %.2f ms",
+               n * 1e6 / static_cast<double>(span), perf_max_ / 1000.0, perf_slow_, perf_update_ / n / 1000.0,
+               perf_draw_ / n / 1000.0);
+    perf_start_ = start;
+    perf_frames_ = 0;
+    perf_slow_ = 0;
+    perf_max_ = perf_update_ = perf_draw_ = 0;
+}
+
+// Frame pacing. A frame that takes a little longer than 16.7 ms waits for
+// the next screen refresh, so a game that is almost fast enough jumps
+// between 60 and 30 frames per second, and that looks jerky. When that
+// happens often, frames are shown at an even 30 per second (every second
+// refresh) until the screen changes (menu, stage).
+void App::pace() {
+    if (pace30_) {
+        int target = last_vcount_ + 2;
+        int now = sceDisplayGetVcount();
+        if (now - target < 0) sceDisplayWaitVblankStartMulti(static_cast<unsigned>(target - now));
+    }
+    last_vcount_ = sceDisplayGetVcount();
+}
+
+void App::watch_pace(SceUInt64 start, SceUInt64 end) {
+    if (screen_ != pace_screen_) {
+        pace_screen_ = screen_;
+        if (pace30_) log_printf("pace: back to 60 fps");
+        pace30_ = false;
+        pace_frames_ = pace_slow_ = 0;
+        pace_skip_ = 30;  // loading a stage or screen is not a slow frame
+        return;
+    }
+    if (pace_skip_ > 0) {
+        pace_skip_--;
+        pace_prev_ = start;
+        return;
+    }
+    if (pace30_ || pace_prev_ == 0) {
+        pace_prev_ = start;
+        return;
+    }
+    // a frame counts as slow when the refresh after it was missed
+    SceUInt64 frame = start - pace_prev_;
+    pace_prev_ = start;
+    (void)end;
+    pace_frames_++;
+    if (frame > 20000) pace_slow_++;
+    if (pace_frames_ >= 120) {
+        if (pace_slow_ >= 12) {
+            pace30_ = true;
+            log_printf("pace: %d of %d frames missed 60 fps, now an even 30 fps", pace_slow_, pace_frames_);
+        }
+        pace_frames_ = pace_slow_ = 0;
+    }
 }
 
 void App::update(float dt) {
@@ -943,6 +1033,8 @@ void App::draw_error() {
 }  // namespace
 
 int main() {
+    // the game on core 0, the audio mixer has core 1 for itself
+    sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0);
     // Overclock: decoding PNGs and Vorbis is noticeably faster at full speed.
     scePowerSetArmClockFrequency(444);
     scePowerSetBusClockFrequency(222);
