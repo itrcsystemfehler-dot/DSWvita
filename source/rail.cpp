@@ -146,6 +146,8 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const 
     waifu_t_ = -1;
     ready_t_ = 0;
     balls_.clear();
+    point_texts_.clear();
+    booms_.clear();
     diff_index_ = std::max(0, std::min(difficulty, static_cast<int>(data_.difficulty.size()) - 1));
     diff_ = data_.difficulty[diff_index_];
     gallery_ = gallery;
@@ -198,7 +200,7 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const 
         spawn_point_.push_back(static_cast<int>(rnd() * sp.points.size()) % static_cast<int>(sp.points.size()));
     away_done_.assign(st_->miniboss_away.size(), false);
 
-    float hp_mult = diff_.name == "Hard" ? 0.5f : (diff_.name == "Gentleman" ? 2.0f : 1.0f);
+    float hp_mult = diff_.name == "Hard" ? 0.5f : 1.0f;  // GirlsClothes: only Hard changes the clothes' HP
     groups_.assign(st_->group_count, PartRt());
     pieces_.assign(st_->piece_count, PartRt());
     for (const GroupDef &gd : st_->groups) {
@@ -286,6 +288,9 @@ void RailGame::preload() {
     for (const GameData::Assistant &a : data_.assistants) add(a.bullet_sprite);
     for (const auto *list : {&data_.ship_idle, &data_.ship_left, &data_.ship_right, &data_.ship_down, &data_.enemy_bullet_frames})
         for (const std::string &s : *list) add(s);
+    for (const char *s : {"Explosion2", "sprite_toonGlow_a", "particles", "mira", "star_1_3", "star_2_4", "star_3_4",
+                          "star_4_4", "star_5_4"})
+        add(s);
     for (const char *s : {"ENERGY_BALL", "PW", "PA", "PI", "PF", "PU", "FRONT", "STAR_BAR", "STAR_BAR_EMPTY"}) add(s);
     for (const std::string &s : {data_.bullet_sprite, data_.enemy_bullet_sprite, data_.coin_sprite, data_.reticle_sprite,
                                  data_.star_empty, data_.star_full, data_.special_bar, diff_.icon})
@@ -534,6 +539,7 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
         update_coins(dt);
     }
     update_sparks(dt);
+    update_booms(dt);
 
     // Animated skirt: toggles between its two frames (GirlSpriteSystem).
     return Running;
@@ -827,12 +833,14 @@ int RailGame::hit_clothes(float x, float y, int skip, int damage) {
             if (p.id == skip) return skip;
             PartRt &r = pieces_[p.id];
             r.hp -= damage;
+            r.seen = true;
+            r.shake = 0.1f;
             r.flash = 0.04f;
             groups_[g.id].flash = 0.04f;
             if (r.hp <= 0) {
                 r.alive = false;
                 if (!p.skirt_to_disable.empty()) hidden_paths_.insert(p.skirt_to_disable);
-                explode(x - cam_x_, y - cam_y_, 0.6f, RGBA8(255, 230, 240, 255));
+                cloth_burst(x - cam_x_, y - cam_y_, false);
                 play("SmallExplosion", 0.5f);
             }
             return p.id;
@@ -841,6 +849,8 @@ int RailGame::hit_clothes(float x, float y, int skip, int damage) {
             if (100000 + g.id == skip) return skip;
             PartRt &r = groups_[g.id];
             r.hp -= damage;
+            r.seen = true;
+            r.shake = 0.1f;
             r.flash = 0.04f;
             if (r.hp <= 0) {
                 r.alive = false;
@@ -848,7 +858,7 @@ int RailGame::hit_clothes(float x, float y, int skip, int damage) {
                 play("ClothDestroy");
                 bullets_to_coins();
                 score_ += static_cast<int>(10000 * diff_.points);
-                for (int n = 0; n < 24; n++) explode(x - cam_x_, y - cam_y_, 1.2f, RGBA8(255, 200, 230, 255));
+                cloth_burst(x - cam_x_, y - cam_y_, true);
                 shake_ = 0.25f;
                 if (diff_.name == "Gentleman" && g.date_over_on_gentleman) {
                     lives_ = 0;
@@ -1030,7 +1040,8 @@ void RailGame::kill_unit(EnemyRt &e, UnitRt &u, bool give_coins) {
     float x, y;
     unit_local(e, u, x, y);
     bool big = e.def->boss || e.def->miniboss || e.def->phase == 1;
-    for (int n = 0; n < (big ? 60 : 18); n++) explode(x, y, big ? 3.0f : 1.0f, RGBA8(255, 180, 80, 255));
+    burst(x, y, big);
+    for (int n = 0; n < (big ? 20 : 6); n++) explode(x, y, big ? 3.0f : 1.0f, RGBA8(255, 180, 80, 255));
     play(big ? "BigExplosion" : "SmallExplosion", big ? 1.0f : 0.6f);
     shake_ = std::max(shake_, big ? 0.6f : 0.1f);
     const UnitDef &d = e.tmpl->units[&u - &e.units[0]];
@@ -1137,15 +1148,102 @@ void RailGame::update_coins(float dt) {
         bool got = player_visible_ && dx * dx + dy * dy < 0.36f;
         if (got) {
             score_ += static_cast<int>(1000 * diff_.points);
+            if (point_texts_.size() < 10) point_texts_.push_back({c.x, c.y, 0, static_cast<int>(1000 * diff_.points)});
             special_ += diff_.name == "Hard" ? 0.012f : 0.008f;
             special_gained();
             play("StarPickup", 0.4f);
         }
-        if (got || c.age > 6) {
+        if (got || c.age > 5) {
             coins_[i] = coins_.back();
             coins_.pop_back();
         } else {
             i++;
+        }
+    }
+}
+
+// ExplosionBurstHD: four explosions of the 8-frame sheet 0.03 s apart, a
+// little apart from each other, and one short flash; minibosses get five
+// at fixed offsets on top.
+void RailGame::burst(float x, float y, bool miniboss) {
+    if (booms_.size() > 160) return;
+    const float k = 0.745f;  // prefab scale
+    auto one = [&](float ox, float oy, float delay) {
+        float a = rnd() * 6.2832f, r = rnd() * 0.69f * k;
+        float life = 0.3f + rnd() * 0.5f;
+        booms_.push_back({0, x + ox + std::cos(a) * r, y + oy + std::sin(a) * r, std::cos(a) * 0.5f, std::sin(a) * 0.5f,
+                          delay, 0, life, (1 + rnd() * 2) * k, 0, 0, 0});
+    };
+    for (int i = 0; i < 4; i++) one(0, 0, i * 0.03f);
+    booms_.push_back({1, x, y, 0, 0, 0, 0, 0.15f, (5 + rnd() * 4) * k, 0, 0, 0});
+    if (miniboss) {
+        static const float kOff[5][2] = {{0, 0}, {-0.52f, 0.46f}, {-0.73f, -0.54f}, {0.56f, 0.6f}, {0.58f, -0.77f}};
+        for (const auto &o : kOff) one(o[0], o[1], rnd() * 0.1f);
+    }
+}
+
+// ParticleClotchDestroyed(Big): spinning "particles" pieces; the big one for
+// a whole garment flies wider and falls down.
+void RailGame::cloth_burst(float x, float y, bool big) {
+    int n = big ? 8 : 1;
+    for (int i = 0; i < n && booms_.size() < 200; i++) {
+        float a = rnd() * 6.2832f, sp = big ? 5 + rnd() * 10 : 0.5f + rnd() * 0.87f;
+        float r = rnd() * (big ? 9.38f : 2.18f) * 0.2f;
+        booms_.push_back({2, x + std::cos(a) * r, y + std::sin(a) * r, std::cos(a) * sp * 0.3f, std::sin(a) * sp * 0.3f,
+                          big ? rnd() * 0.3f : 0, 0, big ? 2.0f : 0.6f + rnd() * 0.4f, (1 + rnd() * 2) * 0.828f,
+                          rnd() * 360, (0.79f + rnd() * 6.27f) * 57.3f * (rnd() < 0.5f ? -1 : 1), big ? 3.0f : 0});
+    }
+}
+
+void RailGame::update_booms(float dt) {
+    for (size_t i = 0; i < booms_.size();) {
+        Boom &b = booms_[i];
+        if (b.delay > 0) {
+            b.delay -= dt;
+            i++;
+            continue;
+        }
+        b.age += dt;
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        b.vy -= b.gravity * dt;
+        b.rot += b.spin * dt;
+        if (b.age >= b.life) {
+            booms_[i] = booms_.back();
+            booms_.pop_back();
+        } else {
+            i++;
+        }
+    }
+}
+
+void RailGame::draw_booms() {
+    const Texture *sheet = tex("Explosion2"), *glow = tex("sprite_toonGlow_a");
+    for (const Boom &b : booms_) {
+        if (b.delay > 0) continue;
+        float t = b.age / b.life;
+        float x = sx(b.x), y = sy(b.y), size = b.size * PX;
+        if (b.kind == 0) {
+            if (!sheet) {
+                vita2d_draw_fill_circle(x, y, size * 0.4f * (1 - t), RGBA8(255, 170, 60, 220));
+                continue;
+            }
+            int f = std::min(7, static_cast<int>(t * 8));  // left to right, top to bottom
+            float cw = sheet->w / 4.0f, ch = sheet->h / 2.0f;
+            vita2d_draw_texture_tint_part_scale(sheet->tex, x - size / 2, y - size / 2, (f % 4) * cw, (f / 4) * ch, cw, ch,
+                                                size / cw, size / ch, C_WHITE);
+        } else if (b.kind == 1) {
+            if (!glow) continue;
+            float s = size * (0.09f + 0.91f * t);
+            float a = t < 0.47f ? 0.5f : 0.5f * (1 - (t - 0.47f) / 0.53f);
+            sprite("sprite_toonGlow_a", x, y, s, s, 0, with_alpha(C_WHITE, a));
+        } else {
+            float a = t > 0.7f ? (1 - t) / 0.3f : 1.0f;
+            if (tex("particles")) {
+                sprite("particles", x, y, size, size, b.rot, with_alpha(C_WHITE, a));
+            } else {
+                draw::rect(x - size / 6, y - size / 6, size / 3, size / 3, with_alpha(RGBA8(255, 220, 235, 255), a));
+            }
         }
     }
 }
@@ -1170,8 +1268,22 @@ void RailGame::update_sparks(float dt) {
             i++;
         }
     }
-    for (auto &g : groups_) g.flash = std::max(0.0f, g.flash - dt);
-    for (auto &p : pieces_) p.flash = std::max(0.0f, p.flash - dt);
+    for (std::vector<PartRt> *list : {&groups_, &pieces_}) {
+        for (PartRt &p : *list) {
+            p.flash = std::max(0.0f, p.flash - dt);
+            p.shake = std::max(0.0f, p.shake - dt);
+            if (p.seen) p.grow += (1 - p.grow) * std::min(1.0f, 8 * dt);
+        }
+    }
+    for (size_t i = 0; i < point_texts_.size();) {
+        point_texts_[i].age += dt;
+        if (point_texts_[i].age > 2.5f) {
+            point_texts_[i] = point_texts_.back();
+            point_texts_.pop_back();
+        } else {
+            i++;
+        }
+    }
 }
 
 // ------------------------------------------------------ power-ups / helpers
@@ -1448,6 +1560,7 @@ void RailGame::draw() {
         draw_enemies();
         draw_player();
     }
+    draw_booms();
     for (const Spark &s : sparks_) {
         float a = s.life / s.max_life;
         float r = s.size * a;
@@ -1514,14 +1627,33 @@ void RailGame::draw_girl() {
 
 void RailGame::draw_reticles() {
     if (phase_ == Intro) return;
-    auto mark = [&](const Box &b, const PartRt &r) {
+    // Girl_Sight: after the first hit a frame grows to the size of the part,
+    // pink-red at full HP, yellow when almost gone, with the HP left inside.
+    auto mark = [&](const Box &b, PartRt &r) {
+        if (!r.seen) return;
         float x = wx(b.cx), y = wy(b.cy);
-        if (x < -40 || x > SCREEN_W + 40 || y < -40 || y > SCREEN_H + 40) return;
-        float k = 1.0f - static_cast<float>(r.hp) / r.max_hp;
-        unsigned c = lerp_color(RGBA8(255, 251, 99, 230), RGBA8(255, 0, 58, 230), k);
-        float size = 0.75f * PX * (1.0f + 0.08f * std::sin(time_ * 8));
-        sprite(data_.reticle_sprite, x, y, size, size, time_ * 40, c);
-        if (!tex(data_.reticle_sprite)) draw::frame(x - size / 2, y - size / 2, size, size, c, 2);
+        float w = b.w * PX * r.grow, h = b.h * PX * r.grow;
+        if (x + w / 2 < 0 || x - w / 2 > SCREEN_W || y + h / 2 < 0 || y - h / 2 > SCREEN_H) return;
+        float k = std::max(0.0f, static_cast<float>(r.hp)) / r.max_hp;
+        unsigned c = lerp_color(RGBA8(255, 251, 99, 255), RGBA8(255, 0, 58, 255), k);
+        if (r.flash > 0) c = RGBA8(148, 148, 148, 255);
+        if (tex(data_.reticle_sprite)) {
+            sprite(data_.reticle_sprite, x, y, w, h, 0, c);
+        } else {
+            draw::frame(x - w / 2, y - h / 2, w, h, c, 3);
+        }
+        if (r.grow < 0.5f || r.hp <= 1) return;
+        float px = std::max(16.0f, std::min(72.0f, std::min(h * 0.42f, w * 0.6f)));
+        float jx = r.shake > 0 ? (rnd() * 2 - 1) * 3 : 0, jy = r.shake > 0 ? (rnd() * 2 - 1) * 3 : 0;
+        std::string n = std::to_string(r.hp);
+        float tx = x - w / 2 + jx, ty = y - px * 0.55f + jy;
+        if (hud_) {
+            hud_->text("ERASBD", px, tx - px * 0.23f, ty + px * 0.05f, w, px * 1.1f, 4, RGBA8(84, 84, 84, 255), n, false,
+                       0, false);
+            hud_->text("ERASBD", px, tx, ty, w, px * 1.1f, 4, c, n, false, 0, false);
+        } else {
+            draw::text(x, y + px * 0.35f, c, px / 20.0f, n, 1);
+        }
     };
     for (const GroupDef &g : st_->groups) {
         for (const PieceDef &p : g.pieces)
@@ -1557,9 +1689,31 @@ void RailGame::draw_enemies() {
     draw_items();
     // coins
     for (const Coin &c : coins_) {
-        float a = c.age > 5 ? 6 - c.age : 1;
+        float a = c.age > 4 && std::fmod(c.age - 4, 0.333f) < 0.166f ? 0.5f : 1.0f;  // blinks 3 times, then gone
+        // MainGame_ScoreCoin: the pink star turns (five pictures, 0.167 s each)
+        static const char *kStar[] = {"star_1_3", "star_2_4", "star_3_4", "star_4_4", "star_5_4"};
+        const char *f = kStar[static_cast<int>((time_ + c.x) / 0.167f) % 5];
+        if (tex(f)) {
+            const Texture *t = tex(f);
+            float k = 0.7f * PX / 128.0f;
+            sprite(f, sx(c.x), sy(c.y), t->w * k, t->h * k, 0, with_alpha(C_WHITE, a));
+            continue;
+        }
         sprite(data_.coin_sprite, sx(c.x), sy(c.y), 0.5f * PX, 0.5f * PX, time_ * 180, with_alpha(C_WHITE, a));
         if (!tex(data_.coin_sprite)) draw::rect(sx(c.x) - 6, sy(c.y) - 6, 12, 12, RGBA8(255, 220, 80, 255));
+    }
+    // "500": the points of a collected star, 0.5 s still, then up and out
+    for (const PointText &p : point_texts_) {
+        float rise = p.age < 0.5f ? 0 : (p.age - 0.5f) / 2.0f;
+        float a = 1 - rise;
+        float x = sx(p.x), y = sy(p.y + 2.27f * rise * (2 - rise));
+        float px = 0.55f * PX;
+        unsigned col = with_alpha(RGBA8(0, 0, 0, 255), a), out = with_alpha(RGBA8(195, 2, 85, 255), a);
+        if (hud_) {
+            hud_->text("upheavtt", px, x - 100, y - px / 2, 200, px, 4, col, std::to_string(p.value), true, out, false);
+        } else {
+            draw::text(x, y, out, 1.0f, std::to_string(p.value), 1);
+        }
     }
     // enemy bullets
     std::string frame = data_.enemy_bullet_sprite;

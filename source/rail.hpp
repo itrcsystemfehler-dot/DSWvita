@@ -130,7 +130,26 @@ private:
         int hp = 0, max_hp = 1;
         bool alive = true;
         float flash = 0;
+        bool seen = false;  // hit once: the sight and the HP number show
+        float grow = 0;     // sight size 0..1 of the collider
+        float shake = 0;    // the number jitters after a hit
     };
+    // floating "+500" of a collected star
+    struct PointText {
+        float x, y, age;
+        int value;
+    };
+    std::vector<PointText> point_texts_;
+    // ExplosionBurstHD (sheet Explosion2 4 x 2, glow), clothes particles
+    struct Boom {
+        int kind;  // 0 explosion, 1 glow, 2 clothes particle
+        float x, y, vx, vy, delay, age, life, size, rot, spin, gravity;
+    };
+    std::vector<Boom> booms_;
+    void burst(float x, float y, bool miniboss);
+    void cloth_burst(float x, float y, bool big);
+    void update_booms(float dt);
+    void draw_booms();
 
     Assets &assets_;
     const GameData &data_;

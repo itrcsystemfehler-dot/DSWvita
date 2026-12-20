@@ -41,7 +41,8 @@ const std::string MINFO = MAP + "/Girl_UnlockInfos";
 // script driven ones (camera, menu panels, card swipe) that the code does.
 const std::vector<std::string> kAutoAnimators = {
     "Title_Letters", "TextStart", "Star",  "Topbar_Points",       "CityMapBG",        "Tower",
-    "MenuGirls",     "SelectLanguage",     "DlcLogoChangeSprite", "BtnGirl_MapSelector", "TinderMenuDisable"};
+    "MenuGirls",     "SelectLanguage",     "DlcLogoChangeSprite", "BtnGirl_MapSelector", "TinderMenuDisable",
+    "Motorbike_MainMenu"};
 
 constexpr float BEAR_SPEED = 800;  // MapSelector pixels per second (NavMesh agent speed 10)
 constexpr float MAP_ZOOM = 0.86f;  // size of the map at its start zoom, measured on the PC version
@@ -185,9 +186,27 @@ void OriginalMenu::setup_nodes() {
 
 // ----------------------------------------------------------------- state
 
-void OriginalMenu::enter_main() { go(Main); }
+void OriginalMenu::enter_main() {
+    reset_launch();
+    go(Main);
+}
+
+// The bike and the curtain back where they were before GO!.
+void OriginalMenu::reset_launch() {
+    UiNode *bg = n(S + "/BG_Other", false);
+    if (!bg) return;
+    ui_.restart(bg);
+    show(S + "/BG_Other/Motorcicle", true);
+    show(S + "/BG_Other/Motorcicle 2", false);
+    if (UiNode *e = n(S + "/BG_Other/MOUNTAINS END", false)) {
+        if (end_x_ == 0) end_x_ = e->px;
+        e->px = end_x_;
+    }
+    if (UiNode *b = n(S + "/BG_Other/Balloon_LetsGo", false)) b->alpha = 0;
+}
 
 void OriginalMenu::enter_girls(int stage_index) {
+    reset_launch();
     for (size_t i = 0; i < girls_.size(); i++)
         if (girls_[i].stage == stage_index) girl_ = static_cast<int>(i);
     bool tinder = !map_ || (prog_.tinder && *prog_.tinder == 1);
@@ -219,10 +238,16 @@ void OriginalMenu::go(Screen s) {
     screen_ = s;
     screen_time_ = 0;
     bool start = s == Main || s == QuitAsk || s == Options || s == Sounds || s == Controls || s == ResetAsk ||
-                 s == Credits;
+                 s == Credits || s == Launch;
     if (start) {
+        if (s == Launch) {
+            show(GI, false);
+            fade(n(PH), false);
+            if (map_) fade(map_, false);
+        }
         bool opts = s == Options || s == Sounds || s == Controls || s == ResetAsk;
         show(OPT, s == Main || s == QuitAsk);
+        show(SO + "/TextStart", false);
         show(OPT + "/Btn_Quit/AreYouSure_Holder", s == QuitAsk);
         show(MO, opts);
         show(BO, s == Options || s == ResetAsk);
@@ -231,8 +256,8 @@ void OriginalMenu::go(Screen s) {
         show(MO + "/Controls", s == Controls);
         show(CR, s == Credits);
         show(SO + "/WaifuScreen", s == Main || s == QuitAsk);
-        show(SO + "/Title_Letters", s != Credits);
-        show(SO + "/ShadowTitle_Letters", s != Credits);
+        show(SO + "/Title_Letters", s != Credits && s != Launch);
+        show(SO + "/ShadowTitle_Letters", s != Credits && s != Launch);
         if (view_to_ != 0) pan_to(0);
         return;
     }
@@ -984,6 +1009,18 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
                 if (swipe_ == 0) c->off_x = std::fabs(c->off_x) < 0.01f ? 0.0f : -c->off_x * 0.7f;
             break;
         }
+        case Launch: {
+            launch_t_ += dt;
+            static const float kWater[] = {0.333f, 0.667f, 1.317f, 1.833f, 2.167f, 2.483f};
+            while (launch_sounds_ < 6 && launch_t_ >= kWater[launch_sounds_]) {
+                launch_sounds_++;
+                play("WaterSound", 0.7f);
+            }
+            if (ui_.take_event("EndTitleLoading") || launch_t_ > 4.2f || (launch_t_ > 0.5f && in.hit(SCE_CTRL_START))) {
+                return Play;
+            }
+            break;
+        }
         case Map:
             update_map(dt, dx, dy, ok, back, in.hit(SCE_CTRL_RTRIGGER) || in.hit(SCE_CTRL_TRIANGLE));
             break;
@@ -1068,7 +1105,12 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
                 if (prog_.save) prog_.save();
                 chosen_stage_ = girls_.empty() ? -1 : girls_[girl_].stage;
                 if (prog_.last_stage) *prog_.last_stage = chosen_stage_;
-                return Play;
+                reset_launch();
+                go(Launch);
+                launch_t_ = 0;
+                launch_sounds_ = 0;
+                if (UiNode *bg = n(S + "/BG_Other")) ui_.trigger(bg, "loading");
+                play("LoadingWaterJet");
             }
             break;
         }
@@ -1149,6 +1191,10 @@ void OriginalMenu::draw() {
     }
 
     draw_pages();
+    if (screen_ == Launch) {
+        const bikes::Bike &bk = bikes::get(bike_);
+        set_sprite(S + "/BG_Other/Motorcicle 2/img_motorcylce", bk.menu[static_cast<int>(time_ / 0.1f) % bk.menu.size()]);
+    }
     ui_.draw(root_, 0, view_y_);
     if (screen_ == Bike) draw_shots();
 

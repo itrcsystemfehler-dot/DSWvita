@@ -223,6 +223,7 @@ private:
         std::vector<float> widths;
     };
     std::unordered_map<std::string, TextLayout> layouts_;
+    std::unordered_map<std::string, int> fit_;  // best-fit font size of one-line boxes
     int layer_seq_ = 0;
     void clip_push(float x, float y, float w, float h);
     void clip_pop();

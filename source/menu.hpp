@@ -51,7 +51,7 @@ public:
     bool money() const { return money_; }  // bonus stage: the MONEY special (a bomb)
 
 private:
-    enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Map, Info, OneHand, Bike, Special, GameMode };
+    enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Map, Info, OneHand, Bike, Special, GameMode, Launch };
     struct Girl {
         int stage = 0;
         std::string name, map_name, card_name, logo, job, blood, tags, description;
@@ -78,6 +78,12 @@ private:
     bool girl_complete() const;
     void enter_bike();
     void draw_pages();
+    // after GO!: back to the city, the bike jumps off over the water and a
+    // black curtain sweeps over the screen (Motorbike_MainMenu_Loading)
+    float launch_t_ = 0;
+    int launch_sounds_ = 0;
+    float end_x_ = 0;
+    void reset_launch();
     // bike select: the preview ship shoots its pattern (screen pixels)
     struct PreviewShot {
         float x, y, vx, w, h;
