@@ -172,6 +172,9 @@ private:
     float phase_time_ = 0;
     float time_ = 0;
     bool paused_ = false;
+    bool loading_ = false;  // pictures still decoding in the background (loading screen)
+    float loading_t_ = 0;
+    void draw_loading();
     // pause menu (Pause_Main of hud.json): 0 speed, 1 deadzone, 2 resume,
     // 3 restart, 4 controls, 5 quit; confirm -1 or 0 no / 1 yes
     int pause_choice_ = 2;

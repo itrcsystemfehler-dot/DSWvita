@@ -335,9 +335,12 @@ void RailGame::preload() {
     for (const std::string &s : {data_.bullet_sprite, data_.enemy_bullet_sprite, data_.coin_sprite, data_.reticle_sprite,
                                  data_.star_empty, data_.star_full, data_.special_bar, diff_.icon})
         add(s);
+    // decoded in the background while the loading screen is shown
     int loaded = 0;
-    for (const std::string &s : names)
-        if (tex(s)) loaded++;
+    for (const std::string &s : names) {
+        assets_.request(s);
+        loaded++;
+    }
     // the HUD, READY?/GO!, pause menu and their animations
     int ui = 0;
     if (hud_) {
@@ -348,8 +351,10 @@ void RailGame::preload() {
         }
     }
     if (warn_ui_) ui += warn_ui_->preload(warn_root_, true);
-    log_printf("stage %d: %d of %u images preloaded, %d HUD images", st_->index, loaded,
+    log_printf("stage %d: %d of %u images requested, %d HUD images", st_->index, loaded,
                static_cast<unsigned>(names.size()), ui);
+    loading_ = assets_.busy();
+    loading_t_ = 0;
 }
 
 void RailGame::enter(Phase p) {
@@ -542,6 +547,13 @@ void RailGame::update_warning(float dt, const Input &in) {
 
 RailGame::Result RailGame::update(float dt, const Input &in) {
     if (!st_) return Quit;
+    if (loading_) {
+        loading_t_ += dt;
+        if (assets_.busy()) return Running;
+        loading_ = false;
+        log_printf("stage %d: pictures loaded in %.1f s", st_->index, loading_t_);
+        phase_time_ = 0;
+    }
     if (paused_) {
         pause_t_ += dt;
         if (pause_root_) {
@@ -1682,8 +1694,32 @@ float RailGame::sy(float ly) const {
     return SCREEN_H / 2.0f - ly * PX + shake;
 }
 
+// The original's "LOADING... PLEASE WAIT :)" while the stage's pictures are
+// decoded; it pulses so that the Vita does not look frozen.
+void RailGame::draw_loading() {
+    draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(13, 13, 13, 255));
+    const Texture *pic = tex("loading");
+    float a = 0.75f + 0.25f * std::sin(loading_t_ * 4.0f);
+    if (pic) {
+        float w = pic->w * SCREEN_W / 1920.0f * 1.4f, h = pic->h * SCREEN_W / 1920.0f * 1.4f;
+        draw::fit(pic, (SCREEN_W - w) / 2, (SCREEN_H - h) / 2, w, h, RGBA8(255, 255, 255, static_cast<int>(255 * a)));
+    } else {
+        draw::text(SCREEN_W / 2, SCREEN_H / 2, C_WHITE, 1.4f, "LOADING...", 1);
+    }
+    int total = assets_.requested_total(), done = assets_.requested_done();
+    if (total > 0) {
+        float f = static_cast<float>(done) / total;
+        draw::rect(SCREEN_W / 2 - 150, SCREEN_H - 70, 300, 4, RGBA8(60, 60, 60, 255));
+        draw::rect(SCREEN_W / 2 - 150, SCREEN_H - 70, 300 * f, 4, RGBA8(255, 60, 120, 255));
+    }
+}
+
 void RailGame::draw() {
     if (!st_) return;
+    if (loading_) {
+        draw_loading();
+        return;
+    }
     draw_background();
     draw_girl();
     if (phase_ != Photo && phase_ != Results) {

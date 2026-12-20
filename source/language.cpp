@@ -50,6 +50,12 @@ bool LanguageScreen::load(std::string &error) {
         b->py = b->py * kSpreadY + kShiftY;
     }
     for (const char *k : {"MenuSelected", "MenuPressed", "DeepSpaceWaifu"}) play(std::string("~") + k);
+    // The flags and the intro (its TV film is a long row of pictures) are
+    // decoded in the background during the splash and the language choice,
+    // so the intro does not stop to load its frames.
+    assets_.request("intro_room");
+    ui_.preload(select_, false);
+    ui_.preload(intro_, true);
     return true;
 }
 
@@ -137,6 +143,13 @@ bool LanguageScreen::update(float dt, const Input &in) {
             room_ = assets_.find_texture("intro_room");
             bg_black_ = intro_->find("TransitionWave/BG_Black");
             wave_ = intro_->find("TransitionWave/TRANSITION");
+            // The wave lies in front of the TV picture (z -6.3 against -4.25),
+            // so it covers it although its sorting order (0) is below the
+            // picture's (1).
+            if (wave_) {
+                wave_->sorted = true;
+                wave_->sort_order = 2;
+            }
             if (UiNode *img = intro_->find("TransitionWave/img_INTRO")) {
                 float x, y, w, h;
                 if (ui_.screen_rect(img, 0, 0, x, y, w, h) && w > 1 && h > 1) {
