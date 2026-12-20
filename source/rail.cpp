@@ -325,7 +325,10 @@ void RailGame::preload() {
                 for (const auto &k : kv.second.sprites) add(k.second);
     for (const PowerUpDef &p : st_->powerups) add(p.sprite);
     add("SHOOT_3_66e724");  // the bomb's ring
-    for (const GameData::Assistant &a : data_.assistants) add(a.bullet_sprite);
+    for (const GameData::Assistant &a : data_.assistants) {
+        add(a.bullet_sprite);
+        add(a.trail_sprite);
+    }
     for (const auto *list : {&data_.ship_idle, &data_.ship_left, &data_.ship_right, &data_.ship_down, &data_.enemy_bullet_frames})
         for (const std::string &s : *list) add(s);
     for (const char *s : {"Explosion2", "sprite_toonGlow_a", "particles", "mira", "star_1_3", "star_2_4", "star_3_4",
@@ -893,16 +896,37 @@ void RailGame::update_shots(float dt) {
     for (size_t i = 0; i < shots_.size();) {
         Shot &s = shots_[i];
         s.age += dt;
-        if (s.kind == 2 && s.age > 0.08f && s.age < 0.38f) {
-            // magnetic: pulled sideways by each enemy inside its circle
+        if (s.kind == 2 && s.age > 0.08f) {
+            // magnetic: a circle (radius 3) around the shot, live from 0.08 s.
+            // Every enemy that comes into it pushes the shot towards its side
+            // for 0.3 s (+0.03 of its x direction per 50 Hz step); the shot
+            // then flies on at that slant, it does not follow the enemy.
+            constexpr float kRadius = 3.0f / UNIT_SCALE;
+            const float kAccel = 0.03f * 50.0f * s.vy;  // x direction grows, the speed is the forward one
             for (EnemyRt &e : enemies_) {
                 if (e.state != 2) continue;
                 for (UnitRt &r : e.units) {
                     float ux, uy;
                     if (!r.alive || !unit_local(e, r, ux, uy)) continue;
                     float dx = ux - s.x, dy = uy - s.y;
-                    if (dx * dx + dy * dy < 2.5f * 2.5f) s.x += (dx > 0 ? 1 : -1) * 1.8f * dt;
+                    if (dx * dx + dy * dy > kRadius * kRadius) continue;
+                    bool known = false;
+                    for (int k = 0; k < s.nseen; k++) known = known || s.seen[k] == &r;
+                    if (known || s.nseen >= 8) continue;
+                    s.seen[s.nseen++] = &r;
+                    for (int k = 0; k < 4; k++)
+                        if (s.push_t[k] <= 0) {
+                            s.push_t[k] = 0.3f;
+                            s.push_dir[k] = dx > 0 ? 1.0f : -1.0f;
+                            break;
+                        }
                 }
+            }
+            for (int k = 0; k < 4; k++) {
+                if (s.push_t[k] <= 0) continue;
+                float step = std::min(dt, s.push_t[k]);
+                s.vx += s.push_dir[k] * kAccel * step;
+                s.push_t[k] -= dt;
             }
         }
         s.x += s.vx * dt;
@@ -1901,10 +1925,19 @@ void RailGame::draw_player() {
     for (const HelperShot &s : helper_shots_) {
         const GameData::Assistant &a = *s.as;
         float x = sx(s.x), y = sy(s.y);
-        if (tex(a.bullet_sprite)) {
+        if (!a.trail_sprite.empty() && tex(a.trail_sprite)) {
+            // the smoke trail hangs behind the rocket
+            float len = std::sqrt(s.vx * s.vx + s.vy * s.vy);
+            float bx = len > 0 ? -s.vx / len : 0, by = len > 0 ? -s.vy / len : -1;
+            float back = std::max(a.trail_w, a.trail_h) * 0.5f;
+            sprite(a.trail_sprite, sx(s.x + bx * back), sy(s.y + by * back), a.trail_w * PX, a.trail_h * PX,
+                   a.trail_rot + s.rot, a.trail_color);
+        }
+        if (!a.bullet_sprite.empty() && tex(a.bullet_sprite)) {
             sprite(a.bullet_sprite, x, y, a.bullet_w * PX, a.bullet_h * PX, a.bullet_rot + s.rot, a.bullet_color);
         } else {
-            draw::rect(x - 3, y - 8, 6, 16, a.text_color);
+            // the machine gun's shot is only its trail: a thin bright line
+            draw::rect(x - 1.5f, y - 12, 3, 24, with_alpha(a.text_color, 0.9f));
         }
     }
     const Texture *shot_tex = tex(shot_sprite_);
@@ -1920,9 +1953,13 @@ void RailGame::draw_player() {
             float rot = std::atan2(s.vy, s.vx) / DEG;
             sprite(shot_sprite_, x, y, 0.25f * k * PX * 2, 0.15f * k * PX * 2, rot, C_WHITE);
         } else if (s.kind == 2) {
-            static const float kOff[3] = {0, -0.3f, 0.3f};
+            // three parallel beams of SHOOT_111 (turned by -90 degrees, the
+            // outer ones 0.8 wide), tilted along the flight
+            static const float kOff[3] = {0, -0.31f, 0.3f};
+            float rot = std::atan2(s.vy, s.vx) / DEG - 180;
             for (int b = 0; b < s.beams; b++)
-                sprite(shot_sprite_, x + kOff[b] * PX, y, 0.333f * PX, 0.333f * PX, time_ * 720 + b * 40, C_WHITE);
+                sprite(shot_sprite_, x + kOff[b] * PX, y, (b == 0 ? 1.0f : 0.8f) * 0.333f * PX, 0.333f * PX, rot,
+                       C_WHITE);
         } else {
             static const float kOff[3] = {0, -0.31f, 0.3f};
             for (int b = 0; b < s.beams; b++) {

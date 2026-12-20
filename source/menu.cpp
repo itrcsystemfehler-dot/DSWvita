@@ -324,6 +324,7 @@ void OriginalMenu::setup_map() {
     show(MINFO + "/GirlInfo_Items", false);
     show(MINFO + "/Slider_Zoom", false);
     show(MCARD + "/GirlStatus_FlatJustice", false);
+    show(CARD + "/GirlStatus_FlatJustice", false);  // Flat Justice mode only (phone swipe card)
     show(MCARD + "/TinderLockedGirl/DlcAcademy", false);
     show(MCARD + "/PixelGirls", false);
     UiNode *worlds[2] = {w0, w1};

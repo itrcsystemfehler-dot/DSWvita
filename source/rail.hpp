@@ -117,6 +117,11 @@ private:
         float age;
         const void *last_hit;  // magnetic shots fly on through an enemy
         int last_cloth;        // shots fly on through the clothes and hit each part once
+        // magnetic shot: enemies that entered its circle, and their pushes
+        const void *seen[8] = {};
+        int nseen = 0;
+        float push_t[4] = {};
+        float push_dir[4] = {};
     };
     struct Ball {
         float x, y, vx, vy, age, hit_cd;
