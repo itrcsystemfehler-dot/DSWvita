@@ -2,6 +2,14 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include <png.h>
+#ifdef __vita__
+#include <psp2/kernel/cpu.h>
+#include <psp2/kernel/threadmgr.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -87,10 +95,7 @@ const Texture *Assets::texture(const std::string &name) {
     if (pending_.count(name)) {
         // asked for in the background: wait for it instead of loading it twice
         while (pending_.count(name)) {
-            {
-                std::unique_lock<std::mutex> l(lock_);
-                if (done_.empty()) wake_.wait_for(l, std::chrono::milliseconds(2));
-            }
+            nap();
             poll();
         }
         it = cache_.find(name);
@@ -115,26 +120,30 @@ void Assets::request(const std::string &raw) {
     if (cache_.count(name) || failed_.count(name) || pending_.count(name)) return;
     std::string path = texture_path(name);
     if (path.empty()) return;  // texture() logs it when it is really used
-    if (!thread_.joinable()) thread_ = std::thread([this] { worker(); });
+    start_worker();
+    if (!started_) return;  // no loader thread: texture() loads it when needed
     pending_.insert(name);
     requested_total_++;
-    {
-        std::lock_guard<std::mutex> l(lock_);
-        todo_.push_back({name, path, nullptr});
-    }
-    wake_.notify_all();
+    lock_.lock();
+    Job j;
+    j.name = name;
+    j.path = path;
+    todo_.push_back(std::move(j));
+    lock_.unlock();
 }
 
 void Assets::poll() {
     std::vector<Job> got;
-    {
-        std::lock_guard<std::mutex> l(lock_);
-        got.swap(done_);
-    }
+    lock_.lock();
+    got.swap(done_);
+    done_bytes_ = 0;
+    lock_.unlock();
     for (Job &j : got) {
         pending_.erase(j.name);
         requested_done_++;
-        store(j.name, j.tex);
+        // a picture libpng's simple reader cannot read: the normal loader
+        store(j.name, j.rgba ? upload(j) : vita2d_load_PNG_file(j.path.c_str()));
+        std::free(j.rgba);
     }
     if (pending_.empty()) requested_total_ = requested_done_ = 0;
 }
@@ -144,32 +153,117 @@ bool Assets::busy() {
     return !pending_.empty();
 }
 
+vita2d_texture *Assets::upload(const Job &j) {
+    vita2d_texture *t = vita2d_create_empty_texture_format(j.w, j.h, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    if (!t) return nullptr;
+    unsigned char *dst = static_cast<unsigned char *>(vita2d_texture_get_datap(t));
+    unsigned stride = vita2d_texture_get_stride(t);
+    if (!dst) return t;
+    for (unsigned y = 0; y < j.h; y++)
+        std::memcpy(dst + static_cast<size_t>(y) * stride, j.rgba + static_cast<size_t>(y) * j.w * 4, j.w * 4);
+    return t;
+}
+
+#ifdef __vita__
+namespace {
+int worker_entry(SceSize, void *argp) {
+    (*static_cast<Assets **>(argp))->run_worker();
+    return sceKernelExitDeleteThread(0);
+}
+}  // namespace
+#endif
+
+#ifdef __vita__
+Assets::QueueLock::QueueLock() {
+    sceKernelCreateLwMutex(reinterpret_cast<SceKernelLwMutexWork *>(work), "dsw_loader_lock", 0, 0, nullptr);
+}
+Assets::QueueLock::~QueueLock() { sceKernelDeleteLwMutex(reinterpret_cast<SceKernelLwMutexWork *>(work)); }
+void Assets::QueueLock::lock() { sceKernelLockLwMutex(reinterpret_cast<SceKernelLwMutexWork *>(work), 1, nullptr); }
+void Assets::QueueLock::unlock() { sceKernelUnlockLwMutex(reinterpret_cast<SceKernelLwMutexWork *>(work), 1); }
+void Assets::nap() { sceKernelDelayThread(2000); }
+#else
+Assets::QueueLock::QueueLock() {}
+Assets::QueueLock::~QueueLock() {}
+void Assets::QueueLock::lock() { m.lock(); }
+void Assets::QueueLock::unlock() { m.unlock(); }
+void Assets::nap() { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+#endif
+
+void Assets::start_worker() {
+    if (started_) return;
+    started_ = true;
+#ifdef __vita__
+    // libpng needs more stack than a default thread has; core 2 is free
+    // (game on core 0, audio on core 1)
+    vita_thread_ = sceKernelCreateThread("dsw_loader", worker_entry, 0x10000100, 0x100000, 0,
+                                         SCE_KERNEL_CPU_MASK_USER_2, nullptr);
+    Assets *self = this;
+    if (vita_thread_ < 0 || sceKernelStartThread(vita_thread_, sizeof self, &self) < 0) {
+        log_printf("loader: cannot start thread (0x%08X)", static_cast<unsigned>(vita_thread_));
+        vita_thread_ = -1;
+        started_ = false;
+    }
+#else
+    thread_ = std::thread([this] { worker(); });
+#endif
+}
+
 void Assets::worker() {
     for (;;) {
         Job j;
-        {
-            std::unique_lock<std::mutex> l(lock_);
-            wake_.wait(l, [this] { return stop_ || !todo_.empty(); });
-            if (stop_) return;
-            j = todo_.front();
+        lock_.lock();
+        // at most ~24 MB of decoded pictures wait for the main thread (the
+        // newlib heap is shared with the game)
+        bool stop = stop_, have = !todo_.empty() && done_bytes_ < 24u * 1024 * 1024;
+        if (have) {
+            j = std::move(todo_.front());
             todo_.pop_front();
         }
-        j.tex = vita2d_load_PNG_file(j.path.c_str());
-        {
-            std::lock_guard<std::mutex> l(lock_);
-            done_.push_back(std::move(j));
+        lock_.unlock();
+        if (stop) return;
+        if (!have) {
+            nap();
+            continue;
         }
-        wake_.notify_all();
+        // Only the PNG decoding happens here; the texture is made on the main
+        // thread (poll), because vita2d and the GPU memory are not meant to be
+        // used from two threads.
+        png_image img;
+        std::memset(&img, 0, sizeof img);
+        img.version = PNG_IMAGE_VERSION;
+        if (png_image_begin_read_from_file(&img, j.path.c_str())) {
+            img.format = PNG_FORMAT_RGBA;
+            j.w = img.width;
+            j.h = img.height;
+            j.bytes = static_cast<size_t>(PNG_IMAGE_SIZE(img));
+            // out of memory: the main thread loads it the normal way
+            j.rgba = static_cast<unsigned char *>(std::malloc(j.bytes));
+            if (j.rgba && !png_image_finish_read(&img, nullptr, j.rgba, 0, nullptr)) {
+                std::free(j.rgba);
+                j.rgba = nullptr;
+            }
+            if (!j.rgba) j.bytes = 0;
+        }
+        png_image_free(&img);
+        lock_.lock();
+        done_bytes_ += j.bytes;
+        done_.push_back(std::move(j));
+        lock_.unlock();
     }
 }
 
 Assets::~Assets() {
-    {
-        std::lock_guard<std::mutex> l(lock_);
-        stop_ = true;
+    lock_.lock();
+    stop_ = true;
+    lock_.unlock();
+#ifdef __vita__
+    if (vita_thread_ >= 0) {
+        SceUInt timeout = 1000000;
+        sceKernelWaitThreadEnd(vita_thread_, nullptr, &timeout);
     }
-    wake_.notify_all();
+#else
     if (thread_.joinable()) thread_.join();
+#endif
 }
 
 const Texture *Assets::find_texture(const std::string &name) {
@@ -199,10 +293,7 @@ void Assets::mark_persistent(const std::string &name) {
 void Assets::unload_level_textures() {
     // The GPU may still be reading textures used in the frame that was just
     // submitted, so wait for it before freeing anything.
-    while (busy()) {
-        std::unique_lock<std::mutex> l(lock_);
-        if (done_.empty()) wake_.wait_for(l, std::chrono::milliseconds(2));
-    }
+    while (busy()) nap();
     vita2d_wait_rendering_done();
     for (auto it = cache_.begin(); it != cache_.end();) {
         if (persistent_.count(it->first)) {

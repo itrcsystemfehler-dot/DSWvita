@@ -1,7 +1,6 @@
 // Loads textures/sounds that the extractor put into ux0:data/DeepSpaceWaifu/
 #pragma once
 
-#include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -71,14 +70,35 @@ private:
     void worker();
     struct Job {
         std::string name, path;
-        vita2d_texture *tex = nullptr;
+        unsigned char *rgba = nullptr;  // decoded on the worker thread (malloc, freed after the upload)
+        size_t bytes = 0;
+        unsigned w = 0, h = 0;
     };
-    std::mutex lock_;
-    std::condition_variable wake_;
+    // the queues between the threads (a kernel lightweight mutex on the Vita)
+    struct QueueLock {
+        QueueLock();
+        ~QueueLock();
+        void lock();
+        void unlock();
+        alignas(8) unsigned char work[64];
+        std::mutex m;  // host builds
+    };
+    QueueLock lock_;
+    static void nap();  // 2 ms
     std::deque<Job> todo_;
     std::vector<Job> done_;
+    size_t done_bytes_ = 0;
     std::set<std::string> pending_;  // requested, not yet in cache_ (main thread only)
-    std::thread thread_;
+    std::thread thread_;  // host builds; on the Vita a kernel thread with a big stack
+    int vita_thread_ = -1;
+    bool started_ = false;
     bool stop_ = false;
+    void start_worker();
+    static vita2d_texture *upload(const Job &j);
+
+public:
+    void run_worker() { worker(); }
+
+private:
     int requested_total_ = 0, requested_done_ = 0;
 };
