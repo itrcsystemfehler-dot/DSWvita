@@ -969,8 +969,9 @@ void RailGame::update_shots(float dt) {
             }
             if (hit) break;
         }
-        // the shot pierces the clothes: each garment it crosses takes one
-        // hit, and the shot flies on to the enemies behind it
+        // as in the original the clothes never stop a shot: each garment it
+        // flies into takes one hit and costs one of its beams, the rest flies
+        // on to the enemies behind or on the clothes
         if (!gone) {
             int id = hit_clothes(s.x + cam_x_, s.y + cam_y_, s.cloth_hit, s.ncloth, kClothDamage[s.kind]);
             if (id >= 0) {
@@ -979,6 +980,7 @@ void RailGame::update_shots(float dt) {
                 } else {
                     s.cloth_hit[5] = id;
                 }
+                if (--s.beams <= 0) gone = true;
             }
         }
         if (gone) {
