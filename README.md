@@ -97,8 +97,10 @@ Die Stage-Daten liest `dsw_stages.py` aus einem **AssetRipper-Export** des Spiel
    Oder: `python dsw_stages.py --export "…/ExportedProject" --out out/ux0/data/DeepSpaceWaifu/stages`
    `Stages.bat` erzeugt dabei auch Grafiken, Sounds und `manifest.json` direkt aus dem Export
    (`dsw_ripper_assets.py`). Der UnityPy-Extraktor ist damit nicht mehr nötig.
-   Außerdem übernimmt `dsw_menu.py` den Aufbau der Original-Menüs (`stages/menu.json`)
-   und kopiert die Schriften des Spiels nach `fonts/`.
+   Außerdem übernimmt `dsw_menu.py` den Aufbau der Original-Menüs (`stages/menu.json`),
+   den ersten Bildschirm mit der Sprachauswahl (`stages/start.json`) und kopiert die
+   Schriften des Spiels nach `fonts/`. Dabei tauscht es wie das Spiel die Grafiken anderer
+   Skins gegen die des Hauptspiels und übernimmt die Zeichen-Ebenen (Canvas-Sortierung).
 3. `out/ux0` wie beim Extraktor nach `ux0:` kopieren. Danach gibt es
    `ux0:data/DeepSpaceWaifu/stages/game.json`, `anims.json` und `stage_0.json` … `stage_19.json`.
 
@@ -108,6 +110,10 @@ Mit `stages/menu.json` sehen Hauptmenü, Optionen, Credits, die Weltkarte und di
 der Mädchen, die Info-Seite und die Wahl des Spielmodus aus wie im Original, mit den Animationen
 des Spiels (Animator-Clips, Bildfolgen, Farbverläufe, Auswahlbilder der Buttons). Neue Mädchen
 werden wie dort über die Summe der Sterne freigeschaltet.
+
+Mit `stages/start.json` beginnt das Spiel wie das Original mit der Sprachauswahl (sechs Flaggen,
+18+-Hinweis unten) und dem kurzen Intro. Die Wahl wird gespeichert; die Texte sind vorerst
+englisch. Kreuz oder Antippen wählt, eine Taste überspringt das Intro.
 
 Im Menü: Steuerkreuz/Stick wählen, Kreuz bestätigt, Kreis geht zurück. Die Stage-Auswahl startet
 auf der Weltkarte: der Bär fährt zum gewählten Mädchen, Kreuz bestätigt, sobald er dort steht.

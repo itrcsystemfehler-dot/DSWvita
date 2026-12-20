@@ -47,18 +47,12 @@ bool starts_with(const std::string &s, const std::string &p) {
     return s.size() >= p.size() && s.compare(0, p.size(), p) == 0;
 }
 
-std::string lower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), ::tolower);
-    return s;
-}
-
 const char *kSpikeAI[] = {"Spike1_CircleLeft_AI", "Spike2_Left_AI", "Spike3_Down_AI", "Spike4_Right_AI",
                           "Spike5_CircleRight_AI"};
 
 }  // namespace
 
 RailGame::RailGame(Assets &assets, const GameData &data) : assets_(assets), data_(data) {
-    for (const auto &kv : assets_.manifest()["textures"].members()) tex_names_[lower(kv.first)] = kv.first;
 }
 
 float RailGame::rnd() {
@@ -71,9 +65,7 @@ float RailGame::rnd() {
 // ------------------------------------------------------------------ assets
 
 const Texture *RailGame::tex(const std::string &name) {
-    if (name.empty()) return nullptr;
-    auto it = tex_names_.find(lower(name));
-    return assets_.texture(it == tex_names_.end() ? name : it->second);
+    return assets_.find_texture(name);
 }
 
 void RailGame::sprite(const std::string &name, float x, float y, float w, float h, float rot_deg, unsigned color,
@@ -201,6 +193,7 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery) {
                           "ShootMissile", "ShootLayser", "MissileExplosion"})
         sound(k);
 
+    preload();
     cam_x_ = st_->cam_x;
     cam_y_ = st_->cam_y;
     if (gallery_) {
@@ -217,6 +210,43 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery) {
     enter(Intro);
     log_printf("rail stage %d started, difficulty %s, %u enemies", st_->index, diff_.name.c_str(),
                static_cast<unsigned>(enemies_.size()));
+}
+
+// Decodes every image the stage can show before it starts. Loading a PNG
+// from the memory card takes a noticeable part of a second, so images that
+// were first loaded when an enemy or power-up appeared made the game stutter.
+void RailGame::preload() {
+    std::set<std::string> names;
+    auto add = [&](const std::string &s) {
+        if (!s.empty()) names.insert(s);
+    };
+    std::set<std::string> clips(std::begin(kSpikeAI), std::end(kSpikeAI));
+    for (const DrawItem &d : st_->girl_draw) add(d.sprite);
+    for (const GroupDef &g : st_->groups) {
+        add(g.sprite);
+        add(g.flash_sprite);
+    }
+    for (const RailEnemyDef &d : st_->enemies) {
+        if (d.tmpl < 0 || d.tmpl >= static_cast<int>(st_->templates.size())) continue;
+        const EnemyTemplate &t = st_->templates[d.tmpl];
+        for (const UnitDef &u : t.units) add(u.sprite);
+        clips.insert(t.chain.begin(), t.chain.end());
+    }
+    for (const std::string &name : clips)
+        if (const Clip *c = data_.clip(name))
+            for (const auto &kv : c->tracks)
+                for (const auto &k : kv.second.sprites) add(k.second);
+    for (const PowerUpDef &p : st_->powerups) add(p.sprite);
+    for (const GameData::Assistant &a : data_.assistants) add(a.bullet_sprite);
+    for (const auto *list : {&data_.ship_idle, &data_.ship_left, &data_.ship_right, &data_.ship_down, &data_.enemy_bullet_frames})
+        for (const std::string &s : *list) add(s);
+    for (const std::string &s : {data_.bullet_sprite, data_.enemy_bullet_sprite, data_.coin_sprite, data_.reticle_sprite,
+                                 data_.star_empty, data_.star_full, data_.special_bar, diff_.icon})
+        add(s);
+    int loaded = 0;
+    for (const std::string &s : names)
+        if (tex(s)) loaded++;
+    log_printf("stage %d: %d of %u images preloaded", st_->index, loaded, static_cast<unsigned>(names.size()));
 }
 
 void RailGame::enter(Phase p) {
@@ -962,11 +992,14 @@ void RailGame::update_items(float dt) {
         bool full = helpers_[0].as && helpers_[1].as;
         if (!gone && can_take && !(full && pickup_lock_ > 0) && (!it.ejected || it.age > 0.6f) &&
             std::fabs(px_ - it.x) * 2 < it.cw + 0.3f && std::fabs(py_ - it.y) * 2 < it.ch + 0.3f) {
-            add_helper(it.as, it.sprite);
+            // copy: add_helper may eject a helper into items_, which can move `it`
+            const GameData::Assistant *as = it.as;
+            std::string sprite = it.sprite;
+            add_helper(as, sprite);
             gone = true;
         }
         if (gone) {
-            items_[i] = items_.back();
+            items_[i] = std::move(items_.back());
             items_.pop_back();
         } else {
             i++;

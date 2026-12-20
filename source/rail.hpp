@@ -162,7 +162,6 @@ private:
     unsigned rng_ = 0x2545F491u;
 
     std::map<std::string, int> sounds_;
-    std::map<std::string, std::string> tex_names_;  // lower-case -> manifest name
 
     // helpers
     float rnd();
@@ -170,6 +169,7 @@ private:
     void play(const std::string &keyword, float volume = 1.0f);
     std::string music_path(const std::string &keyword);
     const Texture *tex(const std::string &name);
+    void preload();
     void sprite(const std::string &name, float sx, float sy, float w, float h, float rot_deg, unsigned color,
                 bool flip = false);
 

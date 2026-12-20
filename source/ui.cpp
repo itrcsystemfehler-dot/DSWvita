@@ -18,11 +18,6 @@ constexpr float DEG = 3.14159265f / 180.0f;
 
 float f(const Json &j, float fallback = 0.0f) { return static_cast<float>(j.num(fallback)); }
 
-std::string lower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), ::tolower);
-    return s;
-}
-
 unsigned mul_color(unsigned a, unsigned b) {
     unsigned out = 0;
     for (int i = 0; i < 4; i++) {
@@ -62,6 +57,10 @@ void read_node(const Json &j, UiNode &n) {
     }
     n.rot = f(j["r"]);
     n.alpha = f(j["a"], 1);
+    if (j.has("so")) {
+        n.sorted = true;
+        n.sort_order = j["so"].integer(0);
+    }
     if (j.has("img")) {
         n.has_image = true;
         n.sprite = j["img"].str();
@@ -89,6 +88,7 @@ void read_node(const Json &j, UiNode &n) {
         }
     }
     n.anim = j["anim"].str();
+    n.skin_trigger = j["trig"].str();
     if (j.has("frames")) {
         const Json &fr = j["frames"];
         for (const Json &sp : fr["sp"].items()) n.frames.push_back(sp.str());
@@ -260,7 +260,6 @@ UiNode *UiNode::find(const std::string &path) {
 // --------------------------------------------------------------------- ui
 
 Ui::Ui(Assets &assets) : assets_(assets) {
-    for (const auto &kv : assets_.manifest()["textures"].members()) tex_names_[lower(kv.first)] = kv.first;
 }
 
 Ui::~Ui() {
@@ -286,6 +285,14 @@ bool Ui::load(const std::string &path, std::string &error) {
         read_node(kv.second, roots_.back());
     }
     for (UiNode &r : roots_) link(r, nullptr);
+    std::function<bool(UiNode &)> mark_below = [&](UiNode &n) {
+        bool any = false;
+        for (UiNode &c : n.children)
+            if (mark_below(c) || (c.sorted && c.sort_order < 0)) any = true;
+        n.below_inside = any;
+        return any;
+    };
+    for (UiNode &r : roots_) mark_below(r);
     clips_.clear();
     for (const auto &kv : j["clips"].members()) {
         UiClip &c = clips_[kv.first];
@@ -345,9 +352,7 @@ UiNode *Ui::find(const std::string &path) {
 }
 
 const Texture *Ui::tex(const std::string &name) {
-    if (name.empty()) return nullptr;
-    auto it = tex_names_.find(lower(name));
-    return assets_.texture(it == tex_names_.end() ? name : it->second);
+    return assets_.find_texture(name);
 }
 
 Ui::Xf Ui::child_xf(const Xf &p, UiNode *pn, UiNode *n) {
@@ -400,7 +405,35 @@ void Ui::draw(UiNode *n, float vx, float vy) {
     if (!n) return;
     for (UiNode *p = n; p; p = p->parent)
         if (!p->on) return;
-    draw_rec(n, world(n), vx, vy);
+    layers_.clear();
+    layer_seq_ = 0;
+    Xf xf = world(n);
+    // canvases with a negative order (backgrounds) come before everything
+    if (n->below_inside) {
+        collect_below(n, xf);
+        std::stable_sort(layers_.begin(), layers_.end(), [](const Layer &a, const Layer &b) { return a.order < b.order; });
+        std::vector<Layer> below;
+        below.swap(layers_);
+        for (const Layer &l : below) draw_rec(l.node, l.xf, vx, vy);
+    }
+    draw_rec(n, xf, vx, vy);
+    // the override-sorted canvases met on the way, lowest order first
+    while (!layers_.empty()) {
+        size_t best = 0;
+        for (size_t i = 1; i < layers_.size(); i++)
+            if (layers_[i].order < layers_[best].order ||
+                (layers_[i].order == layers_[best].order && layers_[i].seq < layers_[best].seq))
+                best = i;
+        Layer l = layers_[best];
+        layers_.erase(layers_.begin() + static_cast<long>(best));
+        clips_stack_ = l.clips;
+        apply_clip_rect();
+        draw_rec(l.node, l.xf, vx, vy);
+    }
+    if (!clips_stack_.empty()) {
+        clips_stack_.clear();
+        apply_clip_rect();
+    }
 }
 
 void Ui::draw_rec(UiNode *n, const Xf &xf, float vx, float vy) {
@@ -439,8 +472,13 @@ void Ui::draw_rec(UiNode *n, const Xf &xf, float vx, float vy) {
                 vita2d_draw_texture_tint_scale_rotate(t->tex, cx, cy, scx, scy, -xf.rot * DEG, col);
             }
         } else if (n->sprite.empty() && n->explicit_color) {
-            float fw = n->fill_x >= 0 ? aw * std::min(1.0f, n->fill_x) : aw;
-            draw::rect(cx - aw / 2, cy - ah / 2, fw, ah, col);
+            // plain colour rect; a quarter turn swaps its sides (the black
+            // frame lines of the selected difficulty are rotated by 90 degrees)
+            float q = std::fmod(std::fabs(xf.rot), 180.0f);
+            float rw = aw, rh = ah;
+            if (q > 45 && q < 135) std::swap(rw, rh);
+            float fw = n->fill_x >= 0 ? rw * std::min(1.0f, n->fill_x) : rw;
+            draw::rect(cx - rw / 2, cy - rh / 2, fw, rh, col);
         }
     }
 #ifdef UI_TRACE
@@ -463,8 +501,26 @@ void Ui::draw_rec(UiNode *n, const Xf &xf, float vx, float vy) {
     }
     bool clip = n->mask && std::fabs(xf.rot) < 0.5f;
     if (clip) clip_push(cx - aw / 2, cy - ah / 2, aw, ah);
-    for (UiNode &c : n->children) draw_rec(&c, child_xf(xf, n, &c), vx, vy);
+    for (UiNode &c : n->children) {
+        if (c.sorted && c.on && c.sort_order < 0) continue;  // drawn before (collect_below)
+        if (c.sorted && c.on) {
+            layers_.push_back({c.sort_order, layer_seq_++, &c, child_xf(xf, n, &c), clips_stack_});
+            continue;
+        }
+        draw_rec(&c, child_xf(xf, n, &c), vx, vy);
+    }
     if (clip) clip_pop();
+}
+
+void Ui::collect_below(UiNode *n, const Xf &xf) {
+    for (UiNode &c : n->children) {
+        if (!c.on) continue;
+        if (c.sorted && c.sort_order < 0) {
+            layers_.push_back({c.sort_order, layer_seq_++, &c, child_xf(xf, n, &c), {}});
+        } else if (c.below_inside) {
+            collect_below(&c, child_xf(xf, n, &c));
+        }
+    }
 }
 
 // Nested axis aligned clip rectangles (uGUI Mask / RectMask2D).
@@ -603,6 +659,13 @@ void Ui::apply_clip(UiNode *n, const UiClip &c, float t) {
     }
 }
 
+bool Ui::take_event(const std::string &name) {
+    auto it = std::find(events_.begin(), events_.end(), name);
+    if (it == events_.end()) return false;
+    events_.erase(it);
+    return true;
+}
+
 void Ui::update(UiNode *root, float dt) {
     frame_++;
     if (!root) return;
@@ -620,6 +683,7 @@ void Ui::update_rec(UiNode *n, float dt) {
         if (fresh) {
             set_state(n, n->anim_auto ? n->ctrl->start : std::string());
             n->sel_anim = -1;
+            if (!n->skin_trigger.empty()) trigger(n, n->skin_trigger);
         }
         int want = n->selected ? 1 : 0;
         if (n->sel_anim != want && (n->anim_auto || n->selected)) {
@@ -643,8 +707,14 @@ void Ui::update_rec(UiNode *n, float dt) {
             }
             bool hide = false;
             if (speed > 0)
-                for (const auto &e : c.events)
-                    if (e.first > prev && e.first <= n->anim_t + 1e-4f && e.second == "DisableThis") hide = true;
+                for (const auto &e : c.events) {
+                    if (!(e.first > prev && e.first <= n->anim_t + 1e-4f)) continue;
+                    if (e.second == "DisableThis") {
+                        hide = true;
+                    } else if (events_.size() < 64) {
+                        events_.push_back(e.second);
+                    }
+                }
             apply_clip(n, c, n->anim_t);
             if (hide) n->on = false;
             if (ended)
@@ -773,17 +843,11 @@ void *Ui::font(const std::string &name, int px) {
     return vf;
 }
 
-void Ui::text(const std::string &font_name, float px_size, float x, float y, float w, float h, int align,
-              unsigned color, const std::string &raw, bool outline, unsigned ocol, bool wrap) {
-    std::string s = plain(raw);
-    int size = std::max(6, static_cast<int>(px_size + 0.5f));
-    vita2d_font *vf = static_cast<vita2d_font *>(font(font_name, size));
+namespace {
 
-    auto width = [&](const std::string &line) -> float {
-        if (vf) return static_cast<float>(vita2d_font_text_width(vf, size, line.c_str()));
-        return static_cast<float>(draw::text_width(size / 20.0f, line));
-    };
-    // word wrap inside the box
+// Word wrap inside a box of width w (pixels); "\n" starts a new line.
+template <class Width>
+std::vector<std::string> wrap_lines(const std::string &s, float w, bool wrap, Width width) {
     std::vector<std::string> lines;
     size_t start = 0;
     while (start <= s.size()) {
@@ -809,6 +873,34 @@ void Ui::text(const std::string &font_name, float px_size, float x, float y, flo
         if (nl == std::string::npos) break;
         start = nl + 1;
     }
+    return lines;
+}
+
+}  // namespace
+
+void Ui::text(const std::string &font_name, float px_size, float x, float y, float w, float h, int align,
+              unsigned color, const std::string &raw, bool outline, unsigned ocol, bool wrap) {
+    int size = std::max(6, static_cast<int>(px_size + 0.5f));
+    vita2d_font *vf = static_cast<vita2d_font *>(font(font_name, size));
+
+    auto width = [&](const std::string &line) -> float {
+        if (vf) return static_cast<float>(vita2d_font_text_width(vf, size, line.c_str()));
+        return static_cast<float>(draw::text_width(size / 20.0f, line));
+    };
+    // Measuring text is slow on the Vita, so the wrapped lines are kept.
+    char tail[48];
+    std::snprintf(tail, sizeof tail, "\x1f%d|%d|%d|%p", size, static_cast<int>(w), wrap ? 1 : 0, static_cast<void *>(vf));
+    std::string key = raw + tail;
+    auto cached = layouts_.find(key);
+    if (cached == layouts_.end()) {
+        if (layouts_.size() > 600) layouts_.clear();
+        TextLayout &l = layouts_[key];
+        l.lines = wrap_lines(plain(raw), w, wrap, width);
+        for (const std::string &line : l.lines) l.widths.push_back(line.empty() ? 0 : width(line));
+        cached = layouts_.find(key);
+    }
+    const std::vector<std::string> &lines = cached->second.lines;
+    const std::vector<float> &widths = cached->second.widths;
     float lh = size * 1.0f;
     float total = lh * lines.size();
     int col = align % 3, row = align / 3;
@@ -816,7 +908,7 @@ void Ui::text(const std::string &font_name, float px_size, float x, float y, flo
     for (size_t i = 0; i < lines.size(); i++) {
         const std::string &line = lines[i];
         if (line.empty()) continue;
-        float lw = width(line);
+        float lw = widths[i];
         float lx = col == 0 ? x : (col == 1 ? x + (w - lw) / 2 : x + w - lw);
         float base = top + lh * i + size * 0.82f;
         if (vf) {

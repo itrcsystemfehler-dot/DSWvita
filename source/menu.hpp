@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -102,8 +103,9 @@ private:
     void fade(UiNode *node, bool on);
 
     UiNode *root_ = nullptr;
-    UiNode *n(const std::string &path);  // below MainMenu, logs a missing path once
-    std::map<std::string, bool> missing_;
+    // below MainMenu, cached; a missing required path is logged once
+    UiNode *n(const std::string &path, bool required = true);
+    std::unordered_map<std::string, UiNode *> nodes_;  // n() results; the tree never changes after load
 
     void setup_nodes();
     void show(const std::string &path, bool on);
