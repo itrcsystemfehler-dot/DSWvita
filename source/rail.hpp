@@ -129,7 +129,35 @@ private:
     struct Ball {
         float x, y, vx, vy, age, hit_cd;
         int bounces;
+        // PlayerSpecial_Ball: hits every enemy part and garment once when it
+        // flies into it, and pierces all of them
+        const void *seen[48] = {};
+        int nseen = 0;
+        int cloth_hit[8] = {};
+        int ncloth = 0;
+        float emit = 0;  // particle emission (40 per second)
+        // SHOOT_TRAIL_BALL: the last 0.5 s of the path
+        float trail_x[16] = {}, trail_y[16] = {}, trail_t[16] = {};
+        int ntrail = 0;
     };
+    // Particles of the specials: the energy ball, the letters' trails, the
+    // speed lines of the glitch (camera-local units)
+    struct Puff {
+        float x, y, vx, vy, life, max_life, size, rot;
+        unsigned color;
+        float alpha;
+        const char *sprite;
+    };
+    std::vector<Puff> puffs_;
+    float glitch_emit_ = 0;
+    float glitch_fx_t_ = -1;  // the 0.5 s picture glitch when the speed glitch goes on or off
+    void update_puffs(float dt);
+    void draw_puffs();
+    void update_waifu(float dt);
+    void draw_waifu();
+    void draw_special_bar();
+    bool waifu_cleared_ = false, waifu_ring_ = false;
+    bool bomb_hearts_ = false;  // the ring of the waifu special: hearts around the screen centre
     struct Coin {
         float x, y, vx, vy, age;
     };
