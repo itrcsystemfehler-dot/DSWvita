@@ -98,7 +98,8 @@ Die Stage-Daten liest `dsw_stages.py` aus einem **AssetRipper-Export** des Spiel
    `Stages.bat` erzeugt dabei auch Grafiken, Sounds und `manifest.json` direkt aus dem Export
    (`dsw_ripper_assets.py`). Der UnityPy-Extraktor ist damit nicht mehr nötig.
    Außerdem übernimmt `dsw_menu.py` den Aufbau der Original-Menüs (`stages/menu.json`),
-   den ersten Bildschirm mit der Sprachauswahl (`stages/start.json`) und kopiert die
+   den ersten Bildschirm mit der Sprachauswahl (`stages/start.json`), das HUD im Spiel
+   (`stages/hud.json`) und kopiert die
    Schriften des Spiels nach `fonts/`. Dabei tauscht es wie das Spiel die Grafiken anderer
    Skins gegen die des Hauptspiels und übernimmt die Zeichen-Ebenen (Canvas-Sortierung).
 3. `out/ux0` wie beim Extraktor nach `ux0:` kopieren. Danach gibt es
@@ -111,9 +112,18 @@ der Mädchen, die Info-Seite und die Wahl des Spielmodus aus wie im Original, mi
 des Spiels (Animator-Clips, Bildfolgen, Farbverläufe, Auswahlbilder der Buttons). Neue Mädchen
 werden wie dort über die Summe der Sterne freigeschaltet.
 
-Mit `stages/start.json` beginnt das Spiel wie das Original mit der Sprachauswahl (sechs Flaggen,
-18+-Hinweis unten) und dem kurzen Intro. Die Wahl wird gespeichert; die Texte sind vorerst
-englisch. Kreuz oder Antippen wählt, eine Taste überspringt das Intro.
+Mit `stages/start.json` beginnt das Spiel wie das Original: erst das Logo und „Loading“ auf dem
+verschwommenen Zimmer, dann die Sprachauswahl (sechs Flaggen, 18+-Hinweis unten) und das kurze
+Intro. Die Wahl wird gespeichert; die Texte sind vorerst englisch. Kreuz oder Antippen wählt, eine
+Taste überspringt Logo und Intro. Liegt `gfx/extra/intro_room.png` (das vorgerenderte
+Neko-Climax-Zimmer, 960×544) auf der Vita, steht das Schild wie im Original im Fernseher.
+Bilder in `gfx/extra/` brauchen keinen Eintrag in `manifest.json`.
+
+Nach der Info-Seite folgen wie im Original: „Girl Complete“ mit One-Hand-Modus (nur wenn das
+Mädchen zu 100 % ausgezogen war), die Bike-Auswahl (focus, spread, magnetic shot) und die
+Special-Auswahl (Bomb, Slow Motion, Speed Glitch, Bouncing Balls, Love Letter; in der
+Bonus-Stage Money), dann der Spielmodus. Kreis geht jeweils eine Seite zurück. Bike und Special
+werden gespeichert.
 
 Im Menü: Steuerkreuz/Stick wählen, Kreuz bestätigt, Kreis geht zurück. Die Stage-Auswahl startet
 auf der Weltkarte: der Bär fährt zum gewählten Mädchen, Kreuz bestätigt, sobald er dort steht.
@@ -126,9 +136,9 @@ rechts oder Kreuz wählt es. Oben/unten blättert ohne Animation.
 | Taste | Funktion |
 | --- | --- |
 | Linker Stick / Steuerkreuz | Schiff bewegen |
-| □ / ✕ / R halten | schießen |
-| △ / ○ / L | Spezialangriff (Bombe), sobald die Leiste voll war |
-| START | Intro überspringen, Pause |
+| □ / ✕ / R halten | schießen (im One-Hand-Modus schießt das Schiff von selbst) |
+| △ / ○ / L | Special: Bombe und Love Letter kosten eine Ladung, Slow Motion und Speed Glitch schalten an und aus und leeren die Leiste, Bouncing Balls kosten 0,4 Leiste |
+| START / R | Intro überspringen (START auch Pause) |
 | L / R im Stage-Menü | Schwierigkeit (Mouse, Easy, Medium, Hard, Gentleman) |
 | Fotomodus | Stick: umsehen, ✕: Foto, ○: weiter |
 

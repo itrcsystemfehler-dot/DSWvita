@@ -24,14 +24,18 @@ public:
     void draw();
 
 private:
-    enum Phase { Choose, Intro, Done };
+    enum Phase { Splash, Choose, Intro, Done };
     Assets &assets_;
     const GameData &data_;
     Ui ui_;
     UiNode *select_ = nullptr, *intro_ = nullptr;
     UiNode *buttons_[6] = {};
     int choice_ = 0;  // index into kButtons (3 x 2 grid, as on screen)
-    Phase phase_ = Choose;
+    Phase phase_ = Splash;
+    // the intro's 3D room, rendered once on the PC (gfx/extra/intro_room.png)
+    const Texture *room_ = nullptr;
+    UiNode *bg_black_ = nullptr;
+    void draw_splash();
     float time_ = 0;
     bool intro_started_ = false;
     std::map<std::string, int> sounds_;

@@ -1,11 +1,17 @@
 #include "language.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 #include "audio.hpp"
+#include "draw.hpp"
 #include "common.hpp"
 
 namespace {
+
+// splash before the language select: logo, then "loading" (seconds)
+constexpr float kSplashLogo = 3.0f;
+constexpr float kSplashLoading = 1.5f;
 
 // Flag buttons in screen order (top row, then bottom row) and the language
 // each one selects in the original's LanguageManager.
@@ -82,6 +88,15 @@ void LanguageScreen::choose() {
 
 bool LanguageScreen::update(float dt, const Input &in) {
     time_ += dt;
+    if (phase_ == Splash) {
+        // the original's splash: the logo twice, then "loading" (about 10 s); shorter here
+        bool skip = time_ > 0.5f && (in.confirm() || in.cancel() || in.hit(SCE_CTRL_START) || in.touch_started);
+        if (skip || time_ > kSplashLogo + kSplashLoading) {
+            phase_ = Choose;
+            time_ = 0;
+        }
+        return false;
+    }
     if (phase_ == Choose) {
         int col = choice_ % 3, row = choice_ / 3;
         int before = choice_;
@@ -116,6 +131,26 @@ bool LanguageScreen::update(float dt, const Input &in) {
         if (!intro_started_) {
             ui_.update(intro_, 0);  // starts the Menu animator in its idle state
             intro_started_ = true;
+            // The original films the Neko Climax sign on a 3D TV in a room. With
+            // the room picture the sign sits on its screen, otherwise it fills
+            // the screen.
+            room_ = assets_.find_texture("intro_room");
+            bg_black_ = intro_->find("TransitionWave/BG_Black");
+            if (UiNode *img = intro_->find("TransitionWave/img_INTRO")) {
+                float x, y, w, h;
+                if (ui_.screen_rect(img, 0, 0, x, y, w, h) && w > 1 && h > 1) {
+                    if (room_) {
+                        // the TV screen in the 960 x 544 render: x 352..644, y 142..305
+                        float ppu = w / std::max(0.001f, std::fabs(img->w * img->kx));
+                        img->scale = 292.0f / w;
+                        img->off_x = (498.0f - x) / ppu;
+                        img->off_y = -(223.5f - y) / ppu;
+                        if (bg_black_) bg_black_->tint = 0x00FFFFFF;  // the room shows through
+                    } else {
+                        img->scale = std::max(SCREEN_W / w, SCREEN_H / h);
+                    }
+                }
+            }
             if (!ui_.trigger(intro_, "Intro")) {
                 phase_ = Done;  // no intro in start.json: straight to the menu
                 return true;
@@ -130,7 +165,31 @@ bool LanguageScreen::update(float dt, const Input &in) {
     return phase_ == Done;
 }
 
+void LanguageScreen::draw_splash() {
+    const Texture *bg = assets_.find_texture("SPLASH_MainGame");
+    if (bg) {
+        draw::cover(bg, 0, 0, SCREEN_W, SCREEN_H);
+    } else {
+        draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(13, 13, 13, 255));
+    }
+    bool logo = time_ < kSplashLogo;
+    float t = logo ? time_ : time_ - kSplashLogo, len = logo ? kSplashLogo : kSplashLoading;
+    float a = std::min(1.0f, std::min(t / 0.4f, (len - t) / 0.4f));
+    const Texture *pic = assets_.find_texture(logo ? "Title_Logo_MainGame" : "loading");
+    if (pic && a > 0) {
+        // the splash shows them at their own size on a 1920 x 1080 screen
+        float w = pic->w * pic->scale * SCREEN_W / 1920.0f * 1.4f, h = pic->h * pic->scale * SCREEN_W / 1920.0f * 1.4f;
+        draw::fit(pic, (SCREEN_W - w) / 2, (SCREEN_H - h) / 2, w, h,
+                  RGBA8(255, 255, 255, static_cast<int>(255 * std::max(0.0f, a))));
+    }
+}
+
 void LanguageScreen::draw() {
+    if (phase_ == Splash) {
+        draw_splash();
+        return;
+    }
+    if (phase_ == Intro && room_ && bg_black_ && bg_black_->on) draw::cover(room_, 0, 0, SCREEN_W, SCREEN_H);
     if (phase_ == Choose) {
         ui_.draw(select_, 0, 0);
     } else if (intro_ && intro_started_) {

@@ -6,7 +6,9 @@
 #include <cstdio>
 
 #include "audio.hpp"
+#include "bikes.hpp"
 #include "common.hpp"
+#include "draw.hpp"
 
 namespace {
 
@@ -25,6 +27,11 @@ const std::string BEHIND = PH + "/LevelImg/LevelsMask/BehindLevel";
 const std::string GI = GC + "/GirlInformation";
 const std::string GM = GI + "/Gameplay";
 const std::string BC = L + "/btnChoice";
+const std::string OH = GI + "/OneHandModeScreen";
+const std::string BS = GI + "/BikeSelect";
+const std::string SS = GI + "/SpecialSelect";
+const std::string NS = SS + "/NormalSpecials/GirlSpecialCheck";
+const std::string SUM = SS + "/SummerSpecial/GirlSpecialCheck";
 const std::string MAP = GC + "/GirlSelect_Map";
 const std::string MS = MAP + "/MapSelector";
 const std::string MCARD = MAP + "/GirlCard/LevelImg/LevelsMask/Level";
@@ -114,6 +121,8 @@ OriginalMenu::OriginalMenu(Assets &assets, Ui &ui, const GameData &data, MenuPro
         girls_.push_back(x);
     }
     if (prog_.difficulty) difficulty_ = *prog_.difficulty;
+    if (prog_.bike) bike_ = std::min(bikes::kCount - 1, std::max(0, *prog_.bike));
+    if (prog_.special) special_ = std::min(bikes::kSpecials - 1, std::max(0, *prog_.special));
     ui_.set_auto(kAutoAnimators);
     setup_nodes();
     for (const char *k : {"MenuSelected", "MenuPressed", "BtnMenuBack", "CardFlip", "OnYesClick"}) sound(k);
@@ -235,9 +244,16 @@ void OriginalMenu::go(Screen s) {
     }
     fade(n(PH), s == Phone);
     if (map_) fade(map_, s == Map);
-    show(GI, s == Info || s == GameMode);
+    show(GI, s == Info || s == OneHand || s == Bike || s == Special || s == GameMode);
     show(BC, s == Info);
     show(GM, s == GameMode);
+    show(OH, s == OneHand);
+    show(BS, s == Bike);
+    show(SS, s == Special);
+    if (s == Special) {
+        show(SS + "/NormalSpecials", !money_);
+        show(SS + "/SummerSpecial", money_);
+    }
     for (const char *p : {"HighScore", "Description", "Hashtags"}) show(GI + "/" + p, s == Info);
     swipe_ = 0;
     swipe_t_ = 0;
@@ -630,6 +646,110 @@ void OriginalMenu::fill_girl() {
     show(GI + "/Picture/DoubleDate", g.stage == 6);
 }
 
+// Best clothes rate of the girl is 100 % (97 and more count): one-hand mode.
+bool OriginalMenu::girl_complete() const {
+    if (girls_.empty() || !prog_.cloth) return false;
+    int st = girls_[girl_].stage;
+    return st >= 0 && st < static_cast<int>(prog_.cloth->size()) && (*prog_.cloth)[st] >= 97;
+}
+
+void OriginalMenu::enter_bike() {
+    go(Bike);
+    shots_.clear();
+    shot_cd_ = 0;
+}
+
+void OriginalMenu::update_shots(float dt) {
+    float px, py, pw, ph;
+    UiNode *pl = n(BS + "/Player_BikeSelect/Player/spritePlayer");
+    if (!pl || !ui_.screen_rect(pl, 0, view_y_, px, py, pw, ph)) return;
+    float top = py - ph * 5;  // WallDeadBulletY+
+    float wx, wy, ww, wh;
+    if (UiNode *wall = n(BS + "/WallDeadBulletY+", false))
+        if (ui_.screen_rect(wall, 0, view_y_, wx, wy, ww, wh)) top = wy;
+    float unit = ph / 1.77f;  // the ship is 1.77 units high
+    float speed = unit * 18 * (bike_ == 2 ? 15.0f / 18.0f : 1.0f);
+    float sx = 0, sy = 0, sw = 0, shh = 0;
+    UiNode *spike = n(BS + "/EnemySpike_BikeSelect/EnemySpike/SpriteSpike", false);
+    bool aim = spike && ui_.screen_rect(spike, 0, view_y_, sx, sy, sw, shh);
+    for (size_t i = 0; i < shots_.size();) {
+        PreviewShot &s = shots_[i];
+        if (bike_ == 2 && aim && std::fabs(s.y - sy) < unit * 3) s.x += (sx > s.x ? 1 : -1) * unit * 1.8f * dt;
+        s.x += s.vx * dt;
+        s.y -= speed * dt;
+        if (s.y < top) {
+            shots_[i] = shots_.back();
+            shots_.pop_back();
+        } else {
+            i++;
+        }
+    }
+    shot_cd_ -= dt;
+    if (shot_cd_ > 0) return;
+    shot_cd_ = 0.12f;
+    float y = py - unit * 0.2f;
+    if (bike_ == 1) {
+        for (int k = -2; k <= 2; k++)
+            shots_.push_back({px + k * 0.2f * unit, y, std::tan(k * 5 * 3.14159f / 180) * speed, 0.25f * unit, 0.15f * unit});
+    } else {
+        float w = bike_ == 0 ? 1.0f : 0.333f, h = 0.333f;
+        for (float off : {-0.31f, 0.0f, 0.3f}) shots_.push_back({px + off * unit, y, 0, h * unit, w * unit});
+    }
+}
+
+void OriginalMenu::draw_shots() {
+    const Texture *t = assets_.find_texture(bikes::get(bike_).shot);
+    for (const PreviewShot &s : shots_) {
+        if (t && t->w > 0 && t->h > 0) {
+            // the texture points right: turned to fly up
+            vita2d_draw_texture_tint_scale_rotate(t->tex, s.x, s.y, s.h / t->w, s.w / t->h, -3.14159f / 2,
+                                                  RGBA8(255, 255, 255, 255));
+        } else {
+            draw::rect(s.x - s.w / 2, s.y - s.h / 2, s.w, s.h, RGBA8(180, 240, 255, 255));
+        }
+    }
+}
+
+// Selection look, texts and previews of the one-hand, bike and special pages.
+void OriginalMenu::draw_pages() {
+    auto pick = [&](const std::string &path, bool sel) {
+        UiNode *b = n(path, false);
+        if (!b) return;
+        if (ui_.has_select_fx(b)) ui_.select(b, sel);
+        else b->scale = sel ? 1.1f : 1.0f;
+        b->alpha = sel ? 1.0f : 0.5f;
+    };
+    if (screen_ == OneHand) {
+        pick(OH + "/Btn_No", onehand_choice_ == 0);
+        pick(OH + "/Btn_Yes", onehand_choice_ == 1);
+        if (UiNode *b = n(OH + "/Btn_No", false)) b->alpha = 1;
+        if (UiNode *b = n(OH + "/Btn_Yes", false)) b->alpha = 1;
+    }
+    if (screen_ == Bike) {
+        const bikes::Bike &bk = bikes::get(bike_);
+        for (int i = 0; i < bikes::kCount; i++)
+            pick(BS + "/BtnBikes/Btn_Bike" + std::to_string(i + 1), i == bike_);
+        set_text(BS + "/Txt_BigTextBlock_Descript", bk.description);
+        int f = static_cast<int>(time_ / 0.1f);
+        set_sprite(BS + "/Player_BikeSelect/Player/spritePlayer", bk.idle[f % bk.idle.size()]);
+        set_sprite(BS + "/Bike/Motorcicle/img_motorcylce", bk.menu[f % bk.menu.size()]);
+        static const char *kSpike[] = {"CORN_1", "CORN_2"};
+        if (UiNode *sp = n(BS + "/EnemySpike_BikeSelect/EnemySpike/SpriteSpike", false))
+            if (sp->has_image) sp->sprite = kSpike[static_cast<int>(time_ / 0.05f) % 2];
+    }
+    if (screen_ == Special) {
+        if (money_) {
+            pick(SUM + "/Btn_Summer", true);
+            set_sprite(SS + "/Img_SpecialExemple", "money_selected");
+            set_text(SS + "/Txt_BigTextBlock_Descript", "THE BEST SUPER POWER");
+        } else {
+            for (int i = 0; i < bikes::kSpecials; i++) pick(NS + "/" + bikes::special(i).button, i == special_);
+            set_sprite(SS + "/Img_SpecialExemple", bikes::special(special_).preview);
+            set_text(SS + "/Txt_BigTextBlock_Descript", bikes::special(special_).text);
+        }
+    }
+}
+
 // ----------------------------------------------------------------- sound
 
 int OriginalMenu::sound(const std::string &keyword) {
@@ -873,6 +993,61 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
                 go(from_map_ ? Map : Phone);
             } else if (ok || dx > 0) {
                 play("MenuPressed");
+                money_ = !girls_.empty() && girls_[girl_].bonus;
+                one_hand_ = false;
+                if (girl_complete()) {
+                    onehand_choice_ = 1;
+                    go(OneHand);
+                } else {
+                    enter_bike();
+                }
+            }
+            break;
+        case OneHand:
+            if (dx) {
+                onehand_choice_ ^= 1;
+                play("MenuSelected");
+            }
+            if (back) {
+                play("BtnMenuBack");
+                go(Info);
+            } else if (ok) {
+                play("MenuPressed");
+                one_hand_ = onehand_choice_ == 1;
+                enter_bike();
+            }
+            break;
+        case Bike:
+            update_shots(dt);
+            if (dx) {
+                bike_ = (bike_ + dx + bikes::kCount) % bikes::kCount;
+                play("MenuSelected");
+            }
+            if (back) {
+                play("BtnMenuBack");
+                go(girl_complete() ? OneHand : Info);
+            } else if (ok) {
+                play("MenuPressed");
+                go(Special);
+            }
+            break;
+        case Special:
+            if (!money_ && (dx || dy)) {
+                // Bomb Slow IncSpeed on top, Ball and Waifu below (the buttons' neighbours)
+                static const int kRight[] = {1, 2, 2, 4, 4}, kLeft[] = {0, 0, 1, 3, 3};
+                static const int kDown[] = {3, 3, 4, 3, 4}, kUp[] = {0, 1, 2, 0, 2};
+                int was = special_;
+                if (dx > 0) special_ = kRight[special_];
+                if (dx < 0) special_ = kLeft[special_];
+                if (dy > 0) special_ = kDown[special_];
+                if (dy < 0) special_ = kUp[special_];
+                if (special_ != was) play("MenuSelected");
+            }
+            if (back) {
+                play("BtnMenuBack");
+                go(Bike);
+            } else if (ok) {
+                play("MenuPressed");
                 go(GameMode);
             }
             break;
@@ -884,10 +1059,12 @@ OriginalMenu::Action OriginalMenu::update(float dt, const Input &in) {
             }
             if (back) {
                 play("BtnMenuBack");
-                go(Info);
+                go(Special);
             } else if (ok) {
                 play("OnYesClick");
                 if (prog_.difficulty) *prog_.difficulty = difficulty_;
+                if (prog_.bike) *prog_.bike = bike_;
+                if (prog_.special) *prog_.special = special_;
                 if (prog_.save) prog_.save();
                 chosen_stage_ = girls_.empty() ? -1 : girls_[girl_].stage;
                 if (prog_.last_stage) *prog_.last_stage = chosen_stage_;
@@ -971,7 +1148,9 @@ void OriginalMenu::draw() {
         highlight(GM + "/btnNo", false);
     }
 
+    draw_pages();
     ui_.draw(root_, 0, view_y_);
+    if (screen_ == Bike) draw_shots();
 
     if (screen_ == Controls) {
         // the PC key picture is replaced by the Vita buttons

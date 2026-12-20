@@ -7,6 +7,8 @@ into the stages folder made by dsw_stages.py:
                 plus the girls table (names, texts, stars needed)
   start.json    the first screen of MainGame_Start: language select, 18+
                 disclaimer and the intro, in the same node format
+  hud.json      the in-game HUD of the first stage (score, stars, special
+                bar, clothes, lives, "skip intro?"), in the same node format
   sprites.json  the menu's sprite keys are added, so that
                 dsw_ripper_assets.py --sprites exports them too
   ../fonts/     the .ttf/.otf fonts the menu uses, copied from the export
@@ -682,6 +684,62 @@ def write_start(export, idx, anims, names, out, debug=None):
     print("start.json: %d bytes" % size)
 
 
+def find_named(nodes, name):
+    """Depth-first search for the first node with this name."""
+    for x in nodes:
+        if x.get("n") == name:
+            return x
+        r = find_named(x.get("ch", []), name)
+        if r is not None:
+            return r
+    return None
+
+
+def write_hud(export, idx, anims, names, out):
+    """The HUD of the first stage -> hud.json. Every stage scene has the same
+    HUD below Canvas/Objects_Moving/Objects_MovingGroup; the engine fills in
+    score, stars, special bar, clothes and lives."""
+    p = None
+    for dp, dn, fn in os.walk(os.path.join(export, "Assets")):
+        for f in fn:
+            if f.startswith("MainGame_0_") and f.endswith(".unity"):
+                p = os.path.join(dp, f)
+                break
+        if p:
+            break
+    if not p:
+        print("hud: MainGame_0_*.unity not found", file=sys.stderr)
+        return
+    s = d.Scene(p, idx)
+    dm = Dumper(s, anims, names)
+    roots = sorted(s.roots(), key=lambda t: s.order.index(t) if t in s.order else 0)
+    tree = [dm.node(t, None) for t in roots]
+    hud = {"format": 1, "scene": os.path.basename(p), "nodes": {},
+           "animators": {v["name"]: v for v in dm.controllers.values()}}
+    base = "Canvas/Objects_Moving/Objects_MovingGroup/"
+    for name in ("HUD", "BtnSkipIntro"):
+        node = find_node(tree, base + name) or find_named(tree, name)
+        if node is None:
+            print("hud: %s not found" % name, file=sys.stderr)
+            continue
+        hud["nodes"][name] = compact(node)
+    ctrls = set()
+
+    def anims_of(n):
+        if n.get("anim"):
+            ctrls.add(n["anim"])
+        for c in n.get("ch", []):
+            anims_of(c)
+    for n in hud["nodes"].values():
+        anims_of(n)
+    hud["animators"] = {k: v for k, v in hud["animators"].items() if k in ctrls}
+    used = {c for a in hud["animators"].values() for st in (a.get("states") or {}).values()
+            for c in st.get("clips") or []}
+    hud["clips"] = {k: v for k, v in anims.clips.items() if k in used}
+    size = d.dump_json(os.path.join(out, "hud.json"), hud)
+    print("hud.json: %d bytes" % size)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--export", required=True, help="the ExportedProject folder of AssetRipper")
@@ -723,6 +781,7 @@ def main():
     size = d.dump_json(os.path.join(out, "menu.json"), menu)
     print("menu.json: %d bytes, %d girls" % (size, len(girls)))
     write_start(export, idx, anims, names, out, a.debug)
+    write_hud(export, idx, anims, names, out)
 
     # sprites used by the menu -> sprites.json (same keys as dsw_stages.py)
     sp_path = os.path.join(out, "sprites.json")
