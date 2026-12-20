@@ -3,6 +3,7 @@
 
 #include <map>
 #include <string>
+#include <unordered_map>
 
 #include <vita2d.h>
 
@@ -27,6 +28,10 @@ public:
     // Lazy texture lookup by manifest name. Returns nullptr when unknown or
     // when the file cannot be decoded, so callers draw a placeholder instead.
     const Texture *texture(const std::string &name);
+    // Same, but the name is matched case-insensitively (stage and menu data
+    // spell some sprite names differently from the manifest). Resolved names
+    // are cached, so this is cheap enough to call for every sprite each frame.
+    const Texture *find_texture(const std::string &name);
     std::string sound_path(const std::string &name) const;
     std::string music_path(const std::string &name) const;
 
@@ -38,7 +43,9 @@ public:
 
 private:
     Json manifest_;
-    std::map<std::string, Texture> cache_;
+    std::unordered_map<std::string, Texture> cache_;  // element pointers stay valid on insert
+    std::unordered_map<std::string, std::string> lower_names_;  // lower-case -> manifest name
+    std::unordered_map<std::string, const Texture *> resolved_;  // find_texture() results
     std::map<std::string, bool> persistent_;
     std::map<std::string, bool> failed_;
 };

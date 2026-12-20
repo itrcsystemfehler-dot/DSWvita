@@ -22,6 +22,7 @@
 #include "game.hpp"
 #include "input.hpp"
 #include "json.hpp"
+#include "language.hpp"
 #include "menu.hpp"
 #include "rail.hpp"
 #include "stage.hpp"
@@ -54,6 +55,7 @@ struct SaveData {
     int difficulty = 2;
     int tinder = 0;       // 1: phone girl selection, 0: world map
     int last_stage = -1;  // stage played last (the bear waits there)
+    int language = 0;     // LanguageManager index chosen on the first screen
 
     void load(size_t levels) {
         best.assign(levels, 0);
@@ -71,6 +73,7 @@ struct SaveData {
         difficulty = j["difficulty"].integer(difficulty);
         tinder = j["is_tinder"].integer(0);
         last_stage = j["last_stage"].integer(-1);
+        language = j["language"].integer(0);
         for (int i = 0; i < kRailStages; i++) {
             rail_best[i] = j["rail_best"][i].integer(0);
             rail_stars[i] = j["rail_stars"][i].integer(0);
@@ -92,6 +95,7 @@ struct SaveData {
         j.set("difficulty", Json::from(static_cast<double>(difficulty)));
         j.set("is_tinder", Json::from(static_cast<double>(tinder)));
         j.set("last_stage", Json::from(static_cast<double>(last_stage)));
+        j.set("language", Json::from(static_cast<double>(language)));
         Json rb = Json::make_array(), rs = Json::make_array(), rc = Json::make_array(), rl = Json::make_array();
         for (int i = 0; i < kRailStages; i++) {
             rb.push(Json::from(static_cast<double>(rail_best[i])));
@@ -107,7 +111,7 @@ struct SaveData {
     }
 };
 
-enum class Screen { Error, Title, Stages, Playing, Gallery, Options };
+enum class Screen { Error, Language, Title, Stages, Playing, Gallery, Options };
 
 class App {
 public:
@@ -138,6 +142,7 @@ private:
     // Menus of the original game (stages/menu.json), when converted.
     Ui *ui_ = nullptr;
     OriginalMenu *menu_ = nullptr;
+    LanguageScreen *lang_ = nullptr;  // first screen (stages/start.json)
     void load_original_menu();
     void update_original_menu(float dt);
     int rail_list_index(int stage_index) const;
@@ -227,6 +232,18 @@ void App::run() {
         game_ = new Game(assets_, cfg_, sfx_);
         if (rail_) rail_game_ = new RailGame(assets_, gdata_);
         if (rail_) load_original_menu();
+        if (menu_ && file_exists(data_path("stages/start.json"))) {
+            lang_ = new LanguageScreen(assets_, gdata_);
+            std::string err;
+            if (lang_->load(err)) {
+                lang_->set_language(save_.language);
+                screen_ = Screen::Language;
+            } else {
+                log_printf("start: %s", err.c_str());
+                delete lang_;
+                lang_ = nullptr;
+            }
+        }
         audio::play_music(menu_music());
     } else {
         log_printf("data error: %s", error_.c_str());
@@ -252,6 +269,7 @@ void App::run() {
 
     audio::shutdown();
     draw::shutdown();
+    delete lang_;
     delete menu_;
     delete ui_;
     delete game_;
@@ -267,6 +285,15 @@ void App::update(float dt) {
     switch (screen_) {
         case Screen::Error:
             if (in_.hit(SCE_CTRL_START) || in_.confirm() || in_.cancel()) quit_ = true;
+            break;
+        case Screen::Language:
+            if (lang_ && lang_->update(dt, in_)) {
+                save_.language = lang_->language();
+                save_.save();
+                delete lang_;  // its menu tree and fonts are not needed again
+                lang_ = nullptr;
+                screen_ = Screen::Title;
+            }
             break;
         case Screen::Title: update_title(); break;
         case Screen::Stages:
@@ -295,6 +322,9 @@ void App::draw() {
     }
     switch (screen_) {
         case Screen::Error: draw_error(); break;
+        case Screen::Language:
+            if (lang_) lang_->draw();
+            break;
         case Screen::Title: draw_title(); break;
         case Screen::Stages:
             if (rail_) {

@@ -5,6 +5,8 @@ into the stages folder made by dsw_stages.py:
 
   menu.json     the menu canvas (positions, sizes, sprites, texts, fonts)
                 plus the girls table (names, texts, stars needed)
+  start.json    the first screen of MainGame_Start: language select, 18+
+                disclaimer and the intro, in the same node format
   sprites.json  the menu's sprite keys are added, so that
                 dsw_ripper_assets.py --sprites exports them too
   ../fonts/     the .ttf/.otf fonts the menu uses, copied from the export
@@ -463,6 +465,40 @@ SKIP_NODES = {"OtherGamesLinks", "Particles_MenuStart", "Particles_LevelSelect",
 FONTS = ("upheavtt", "YeahPapa", "MAGNETOB", "PressStart2P-Regular", "Blogger_Sans-Medium")
 
 
+# ScriptableSkinManager of the main game (filled by skin_table): the scene
+# often holds another skin's sprite (Fantasy, Flat Justice ...), which the
+# game swaps on start for nodes with SkinCheck_Sprite / _Mat / _AnimTrigger.
+SKIN = {"sprites": {}, "materials": {}, "triggers": {}}
+
+
+def skin_table(idx, names):
+    sk = {"sprites": {}, "materials": {}, "triggers": {}}
+    g = next((k for k, v in idx.guid.items() if v.endswith(os.sep + "ScriptableSkinManager.asset")), None)
+    doc = (idx.asset_doc(g) if g else None) or {}
+    for entry in doc.get("listSprites") or []:
+        keys = [idx.sprite_key(x, names) for x in entry.get("sprite") or []]
+        if keys and keys[0]:
+            for k in keys[1:]:
+                if k and k != keys[0]:
+                    sk["sprites"][k] = keys[0]   # index 0 is the main game skin
+    for entry in doc.get("listMats") or []:
+        mats = entry.get("mats") or []
+        if not mats:
+            continue
+        main = idx.material_texture(mats[0])
+        tex = idx.texture_key(main[2], names) if main and main[2] else None
+        for m in mats[1:]:
+            other = idx.material_texture(m)
+            if other and other[0] and other[0] != main[0]:
+                sk["materials"][other[0]] = {"material": main[0], "texture": tex}
+    for entry in doc.get("listTriggers") or []:
+        tr = entry.get("triggers") or []
+        for t in tr[1:]:
+            if t and t != tr[0]:
+                sk["triggers"][t] = tr[0]
+    return sk
+
+
 # Materials whose look comes from a shader effect: their texture alone looks wrong.
 EFFECT_MATERIALS = ("Prismatic", "Distortion", "Glitch", "Blur", "KOBOLD")
 
@@ -532,12 +568,20 @@ def compact(n):
         o["k"] = sc[:2]
     if n.get("rotZ"):
         o["r"] = n["rotZ"]
+    skin = any(t and t.startswith("SkinCheck_") for t in types)
     for c in n.get("c", []):
         t = c.get("type")
         if t == "Image" and c.get("enabled", True):
             o["img"] = c.get("sprite") or ""
-            if not o["img"] and c.get("mtex"):
-                mtex = (c["mtex"], c.get("material") or "")
+            if skin:
+                o["img"] = SKIN["sprites"].get(o["img"], o["img"])
+            mat = c.get("material") or ""
+            if skin and mat in SKIN["materials"]:
+                m = SKIN["materials"][mat]
+                if not o["img"] and m.get("texture"):
+                    mtex = (m["texture"], m["material"])
+            elif not o["img"] and c.get("mtex"):
+                mtex = (c["mtex"], mat)
             if c.get("color"):
                 o["col"] = c["color"]
             if c.get("fill"):
@@ -571,10 +615,22 @@ def compact(n):
             o["sr"] = 1
         elif t == "Animator" and c.get("controller"):
             o["anim"] = c["controller"]
+        elif t == "Canvas" and c.get("override"):
+            o["so"] = c.get("sort") or 0   # drawn above everything of a lower order
+        elif t == "SkinCheck_AnimTrigger":
+            vals = [v for v in (c.get("fields") or {}).values() if isinstance(v, str)]
+            trig = next((SKIN["triggers"].get(v, v) for v in vals
+                         if v in SKIN["triggers"] or v in SKIN["triggers"].values()), None)
+            if trig is None and len(set(SKIN["triggers"].values())) == 1:
+                trig = next(iter(SKIN["triggers"].values()))
+            if trig:
+                o["trig"] = trig   # fired on the node's Animator when it starts
         elif c.get("fields") and c.get("enabled", True):
             script_fx(o, t, c["fields"])
-    if mtex and o.get("img") == "" and ("uv" in o or not any(k in mtex[1] for k in EFFECT_MATERIALS)):
-        o["img"] = mtex[0]   # material texture; with "uv" the engine scrolls it
+    if mtex and o.get("img") == "" and not any(k in mtex[1] for k in EFFECT_MATERIALS):
+        o["img"] = mtex[0]   # material texture (e.g. the stars); with "uv" the engine scrolls it
+    # MenuPhoneDistortion_Mat only bends the picture behind it; its WAVES
+    # texture is a normal map and must not be drawn.
     if "mask" in o and "img" in o and o["img"] == "":
         o.pop("img")
     ch = [x for x in (compact(c) for c in n.get("ch", [])) if x]
@@ -595,6 +651,37 @@ def find_node(roots, path):
     return cur
 
 
+def write_start(export, idx, anims, names, out, debug=None):
+    """MainGame_Start -> start.json: the language select (first screen of the
+    game), the 18+ disclaimer and the intro that leads to the main menu.
+    A flag calls LanguageManager.ChangeLanguage(i) (0 English, 1 Japanese,
+    2 Russian, 3 Chinese, 4 Portuguese BR, 5 Korean), hides LanguageSelect and
+    fires "Intro" on the Menu animator; its clip ends with LoadMenuScene."""
+    p = find(export, "MainGame_Start.unity")
+    if not p:
+        print("start: MainGame_Start.unity not found", file=sys.stderr)
+        return
+    s = d.Scene(p, idx)
+    dm = Dumper(s, anims, names)
+    roots = sorted(s.roots(), key=lambda t: s.order.index(t) if t in s.order else 0)
+    tree = [dm.node(t, None) for t in roots]
+    if debug:
+        d.dump_json(os.path.join(debug, "MainGame_Start.json"), {"scene": "MainGame_Start", "roots": tree,
+                                                                   "animators": dm.controllers})
+    start = {"format": 1, "nodes": {}, "animators": {v["name"]: v for v in dm.controllers.values()}}
+    for path in ("Canvas/LanguageSelect", "Canvas/Menu"):
+        node = find_node(tree, path)
+        if node is None:
+            print("start: %s not found" % path, file=sys.stderr)
+            continue
+        start["nodes"][path.split("/")[-1]] = compact(node)
+    used = {c for a in start["animators"].values() for st in (a.get("states") or {}).values()
+            for c in st.get("clips") or []}
+    start["clips"] = {k: v for k, v in anims.clips.items() if k in used}
+    size = d.dump_json(os.path.join(out, "start.json"), start)
+    print("start.json: %d bytes" % size)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--export", required=True, help="the ExportedProject folder of AssetRipper")
@@ -611,6 +698,9 @@ def main():
         sys.exit("MainGame_Menu.unity not found in " + export)
     s = d.Scene(p, idx)
     names = {}
+    SKIN.update(skin_table(idx, names))
+    print("skins: %d sprites, %d materials, %d triggers swapped to the main game skin"
+          % (len(SKIN["sprites"]), len(SKIN["materials"]), len(SKIN["triggers"])))
     dm = Dumper(s, anims, names)
     roots = sorted(s.roots(), key=lambda t: s.order.index(t) if t in s.order else 0)
     tree = [dm.node(t, None) for t in roots]
@@ -632,6 +722,7 @@ def main():
         menu["nodes"][path.split("/")[-1]] = compact(node)
     size = d.dump_json(os.path.join(out, "menu.json"), menu)
     print("menu.json: %d bytes, %d girls" % (size, len(girls)))
+    write_start(export, idx, anims, names, out, a.debug)
 
     # sprites used by the menu -> sprites.json (same keys as dsw_stages.py)
     sp_path = os.path.join(out, "sprites.json")

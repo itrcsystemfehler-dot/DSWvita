@@ -5,6 +5,7 @@
 #pragma once
 
 #include <map>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,11 @@ struct UiNode {
     float kx = 1, ky = 1, rot = 0;
     bool rect = true;  // RectTransform; false: plain Transform (sits at the parent's pivot)
     float alpha = 1;  // CanvasGroup
+    // Canvas with override sorting: the subtree is drawn after everything of a
+    // lower order, whatever its place in the tree (menu.json "so").
+    bool sorted = false;
+    int sort_order = 0;
+    bool below_inside = false;  // a descendant has a negative order (drawn first)
 
     bool has_image = false;
     std::string sprite;
@@ -97,6 +103,7 @@ struct UiNode {
     // ImageLerpColor (lerp), button selection (bscale, bsprite, bcolor),
     // scrolling texture (uv) and explicit button neighbours (nav)
     std::string anim;
+    std::string skin_trigger;  // SkinCheck_AnimTrigger: fired when the node starts
     const UiController *ctrl = nullptr;
     std::string state;
     float anim_t = 0;
@@ -154,6 +161,9 @@ public:
 
     // Runs the effects of all active nodes below root.
     void update(UiNode *root, float dt);
+    // Animation events (other than DisableThis) fired since the last call
+    // that took them, e.g. "LoadMenuScene" at the end of the intro.
+    bool take_event(const std::string &name);
     // Animator controllers that run by themselves (the rest only on trigger).
     void set_auto(const std::vector<std::string> &controllers);
     // Back to the Animator's first state (for a node shown again).
@@ -198,6 +208,22 @@ private:
         float x0, y0, x1, y1;
     };
     std::vector<Clip> clips_stack_;
+    struct Layer {
+        int order, seq;
+        UiNode *node;
+        Xf xf;
+        std::vector<Clip> clips;
+    };
+    std::vector<Layer> layers_;
+    void collect_below(UiNode *n, const Xf &xf);
+    std::vector<std::string> events_;
+    // word-wrapped lines of a text, keyed by text, font, size and width
+    struct TextLayout {
+        std::vector<std::string> lines;
+        std::vector<float> widths;
+    };
+    std::unordered_map<std::string, TextLayout> layouts_;
+    int layer_seq_ = 0;
     void clip_push(float x, float y, float w, float h);
     void clip_pop();
     void apply_clip_rect();
@@ -207,7 +233,6 @@ private:
     void apply_clip(UiNode *n, const UiClip &c, float t);
     UiNode *resolve(const std::string &path);
     std::vector<UiNode> roots_;
-    std::map<std::string, std::string> tex_names_;
     std::map<std::string, FontFile> fonts_;
 
     Xf world(UiNode *n);

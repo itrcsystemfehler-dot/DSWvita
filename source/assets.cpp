@@ -1,6 +1,16 @@
 #include "assets.hpp"
 
+#include <algorithm>
+#include <cctype>
+
 #include "common.hpp"
+
+namespace {
+std::string lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+}  // namespace
 
 unsigned Texture::alpha_at(int x, int y) const {
     if (!tex || x < 0 || y < 0 || x >= w || y >= h) return 0;
@@ -29,6 +39,8 @@ bool Assets::load_manifest(std::string &error) {
                 std::to_string(DATA_FORMAT_VERSION) + ". Run the matching extractor again.";
         return false;
     }
+    lower_names_.clear();
+    for (const auto &kv : manifest_["textures"].members()) lower_names_[lower(kv.first)] = kv.first;
     log_printf("manifest: %u textures, %u sounds, %u music tracks",
                static_cast<unsigned>(manifest_["textures"].size()),
                static_cast<unsigned>(manifest_["sounds"].size()),
@@ -65,6 +77,16 @@ const Texture *Assets::texture(const std::string &name) {
     return &t;
 }
 
+const Texture *Assets::find_texture(const std::string &name) {
+    if (name.empty()) return nullptr;
+    auto r = resolved_.find(name);
+    if (r != resolved_.end()) return r->second;
+    auto it = lower_names_.find(lower(name));
+    const Texture *t = texture(it == lower_names_.end() ? name : it->second);
+    resolved_[name] = t;
+    return t;
+}
+
 std::string Assets::sound_path(const std::string &name) const {
     std::string rel = manifest_["sounds"][name].str();
     return rel.empty() ? std::string() : data_path(rel);
@@ -92,4 +114,5 @@ void Assets::unload_level_textures() {
         it = cache_.erase(it);
     }
     failed_.clear();
+    resolved_.clear();  // it points into cache_
 }

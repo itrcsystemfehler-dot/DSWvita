@@ -37,6 +37,7 @@ add_executable(${PROJECT_NAME}
     source/rail.cpp
     source/ui.cpp
     source/menu.cpp
+    source/language.cpp
 )
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE VITA_VERSION_STRING="${VITA_VERSION}")

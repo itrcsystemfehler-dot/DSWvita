@@ -120,12 +120,12 @@ OriginalMenu::OriginalMenu(Assets &assets, Ui &ui, const GameData &data, MenuPro
     log_printf("original menu: %u girls", static_cast<unsigned>(girls_.size()));
 }
 
-UiNode *OriginalMenu::n(const std::string &path) {
+UiNode *OriginalMenu::n(const std::string &path, bool required) {
+    auto it = nodes_.find(path);
+    if (it != nodes_.end()) return it->second;
     UiNode *x = root_ ? root_->find(path) : nullptr;
-    if (!x && !missing_[path]) {
-        missing_[path] = true;
-        log_printf("menu.json: %s missing", path.c_str());
-    }
+    if (!x && required) log_printf("menu.json: %s missing", path.c_str());
+    nodes_[path] = x;
     return x;
 }
 
@@ -574,7 +574,7 @@ void OriginalMenu::fill_girl() {
     for (const std::string &base : {PH + "/PointsAndCloth/txt_cloth", GI + "/PointsAndCloth/txt_cloth"}) {
         if (UiNode *bar = n(base + "/BarFill_Cloth/BarFill")) bar->fill_x = complete ? 1.0f : cloth / 100.0f;
         for (const char *pct : {"/Txt_Percent", "/txt_Percent"}) {
-            UiNode *t = root_ ? root_->find(base + pct) : nullptr;
+            UiNode *t = n(base + pct, false);
             if (!t) continue;
             t->set_text(complete ? "COMPLETE" : std::to_string(cloth) + "%");
             t->tint = complete ? C_YELLOW : C_WHITE;
@@ -965,7 +965,7 @@ void OriginalMenu::draw() {
         for (int i = 0; i < 5; i++) {
             std::string b = GM + "/Dificulty/" + kDiffButtons[i];
             highlight(b, i == difficulty_);
-            if (UiNode *sel = root_->find(b + "/Sel")) sel->on = i == difficulty_;  // only two buttons have one
+            if (UiNode *sel = n(b + "/Sel", false)) sel->on = i == difficulty_;  // only two buttons have one
         }
         highlight(GM + "/btnYes", true);
         highlight(GM + "/btnNo", false);
