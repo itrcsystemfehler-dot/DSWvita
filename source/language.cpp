@@ -10,8 +10,8 @@
 namespace {
 
 // splash before the language select: logo, then "loading" (seconds)
-constexpr float kSplashLogo = 3.0f;
-constexpr float kSplashLoading = 1.5f;
+constexpr float kSplashLogo = 2.0f;
+constexpr float kSplashLoading = 2.0f;
 
 // Flag buttons in screen order (top row, then bottom row) and the language
 // each one selects in the original's LanguageManager.
@@ -89,7 +89,7 @@ void LanguageScreen::choose() {
 bool LanguageScreen::update(float dt, const Input &in) {
     time_ += dt;
     if (phase_ == Splash) {
-        // the original's splash: the logo twice, then "loading" (about 10 s); shorter here
+        // the original's splash: the title logo for 2 s, then "loading" for 2 s
         bool skip = time_ > 0.5f && (in.confirm() || in.cancel() || in.hit(SCE_CTRL_START) || in.touch_started);
         if (skip || time_ > kSplashLogo + kSplashLoading) {
             phase_ = Choose;
@@ -180,12 +180,9 @@ void LanguageScreen::place_wave() {
 }
 
 void LanguageScreen::draw_splash() {
-    const Texture *bg = assets_.find_texture("SPLASH_MainGame");
-    if (bg) {
-        draw::cover(bg, 0, 0, SCREEN_W, SCREEN_H);
-    } else {
-        draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(13, 13, 13, 255));
-    }
+    // Unity's start screen: dark grey without the Unity logo (SPLASH_MainGame
+    // is the boss warning picture, not part of it)
+    draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(13, 13, 13, 255));
     bool logo = time_ < kSplashLogo;
     float t = logo ? time_ : time_ - kSplashLogo, len = logo ? kSplashLogo : kSplashLoading;
     float a = std::min(1.0f, std::min(t / 0.4f, (len - t) / 0.4f));

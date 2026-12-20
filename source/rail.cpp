@@ -88,6 +88,26 @@ RailGame::RailGame(Assets &assets, const GameData &data) : assets_(assets), data
             log_printf("hud.json loaded");
         }
     }
+    path = data_path("stages/warning.json");
+    if (read_file(path, probe)) {
+        warn_ui_.reset(new Ui(assets_));
+        warn_root_ = warn_ui_->load(path, error) ? warn_ui_->find("WarningBoss_Main") : nullptr;
+        warn_ = warn_root_ ? warn_root_->find("Warning") : nullptr;
+        if (!warn_) {
+            log_printf("warning.json: %s", error.empty() ? "no WarningBoss_Main/Warning" : error.c_str());
+            warn_ui_.reset();
+            warn_root_ = nullptr;
+        } else {
+            warn_->on = false;
+            warn_city_ = warn_->find("mask/imgWarning");
+            // upheavtt has capitals only: the original shows the texts in capitals
+            for (const char *t : {"WarningText/txtWarning", "BlackBands/imgBandTop/txtWarning_TopBand",
+                                  "BlackBands/imgBandBot/txtWarning_BotBand"})
+                if (UiNode *n = warn_->find(t))
+                    for (char &c : n->text.text) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            log_printf("warning.json loaded");
+        }
+    }
 }
 
 RailGame::~RailGame() = default;
@@ -181,6 +201,9 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const 
     pick(bk.right, data_.ship_right, ship_right_);
     shot_sprite_ = tex(bk.shot) ? std::string(bk.shot) : data_.bullet_sprite;
     paused_ = false;
+    warn_t_ = -1;
+    warn_music_.clear();
+    if (warn_) warn_->on = false;
     time_ = 0;
     score_ = 0;
     stars_ = 0;
@@ -315,7 +338,18 @@ void RailGame::preload() {
     int loaded = 0;
     for (const std::string &s : names)
         if (tex(s)) loaded++;
-    log_printf("stage %d: %d of %u images preloaded", st_->index, loaded, static_cast<unsigned>(names.size()));
+    // the HUD, READY?/GO!, pause menu and their animations
+    int ui = 0;
+    if (hud_) {
+        bool clips = true;
+        for (UiNode *r : {hud_root_, hud_skip_, trans_root_, pause_root_}) {
+            ui += hud_->preload(r, clips);
+            clips = false;
+        }
+    }
+    if (warn_ui_) ui += warn_ui_->preload(warn_root_, true);
+    log_printf("stage %d: %d of %u images preloaded, %d HUD images", st_->index, loaded,
+               static_cast<unsigned>(names.size()), ui);
 }
 
 void RailGame::enter(Phase p) {
@@ -353,7 +387,11 @@ void RailGame::enter(Phase p) {
             set_path(st_->level, false);
             break;
         case Warning:
-            play("WarningBoss");
+            if (warn_) {
+                start_warning();
+            } else {
+                play("WarningBoss");
+            }
             break;
         case Boss: {
             bullets_.clear();
@@ -369,7 +407,11 @@ void RailGame::enter(Phase p) {
                 }
             }
             std::string m = music_path(st_->boss_music.empty() ? "BossSound" : st_->boss_music);
-            if (!m.empty()) audio::play_music(m);
+            if (warn_t_ >= 0) {
+                warn_music_ = m;  // after the warning, as in the original
+            } else if (!m.empty()) {
+                audio::play_music(m);
+            }
             break;
         }
         case BossDead:
@@ -454,6 +496,50 @@ void RailGame::finish_results() {
 
 // ------------------------------------------------------------------ update
 
+// The music pauses, the warning sound plays and the clip WarningBossAnim
+// runs: fade in for 1 s, WARNING and the red city blink every 0.5 s, the
+// bands scroll, fade out from 4 s; at 5 s the boss music starts.
+void RailGame::start_warning() {
+    warn_->on = true;
+    warn_ui_->restart(warn_);
+    warn_ui_->trigger(warn_, "Go");
+    warn_t_ = 0;
+    warn_x_ = warn_y_ = 0;
+    audio::stop_music();
+    play("WarningBoss");
+}
+
+void RailGame::update_warning(float dt, const Input &in) {
+    if (!warn_ || warn_t_ < 0) return;
+    warn_t_ += dt;
+    warn_ui_->update(warn_root_, dt);
+    // WarningBossMovement: the city in the band moves against the stick
+    float mx = in.lx, my = -in.ly;
+    if (in.held & SCE_CTRL_LEFT) mx = -1;
+    if (in.held & SCE_CTRL_RIGHT) mx = 1;
+    if (in.held & SCE_CTRL_UP) my = 1;
+    if (in.held & SCE_CTRL_DOWN) my = -1;
+    float len = std::sqrt(mx * mx + my * my);
+    if (len < 0.2f) {
+        mx = my = 0;
+    } else {
+        mx /= len;
+        my /= len;
+    }
+    warn_x_ = std::max(-2.09f, std::min(2.09f, warn_x_ - mx * 2 * dt));
+    warn_y_ = std::max(-4.06f, std::min(4.06f, warn_y_ - my * 2 * dt));
+    if (warn_city_) {
+        warn_city_->off_x = warn_x_ * 100;
+        warn_city_->off_y = warn_y_ * 100;
+    }
+    if (warn_t_ >= 5.0f) {
+        warn_->on = false;
+        warn_t_ = -1;
+        if (!warn_music_.empty()) audio::play_music(warn_music_);
+        warn_music_.clear();
+    }
+}
+
 RailGame::Result RailGame::update(float dt, const Input &in) {
     if (!st_) return Quit;
     if (paused_) {
@@ -483,6 +569,7 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
         if (hud_skip_) hud_->update(hud_skip_, dt, !hud_root_);
         if (trans_root_) hud_->update(trans_root_, dt, false);
     }
+    update_warning(dt, in);
     if (slow_on_) dt *= 0.5f;  // slow motion: the whole game at half speed
     time_ += dt;
     phase_time_ += dt;
@@ -512,7 +599,8 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
             if (mover_.done) enter(Warning);
             break;
         case Warning:
-            if (phase_time_ > 2.3f) enter(Boss);
+            // the original's boss comes 0.3 s after the warning appears
+            if (phase_time_ > (warn_ ? 0.3f : 2.3f)) enter(Boss);
             break;
         case Boss:
             move_camera(dt, 1.0f);
@@ -1611,6 +1699,7 @@ void RailGame::draw() {
         draw::rect(sx(s.x) - r / 2, sy(s.y) - r / 2, r, r, with_alpha(s.color, a));
     }
     if (flash_screen_ > 0) draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(255, 255, 255, static_cast<int>(flash_screen_ * 160)));
+    if (warn_ && warn_t_ >= 0) warn_ui_->draw(warn_root_, 0, 0);
     draw_hud();
     draw_overlay();
 }
@@ -1915,7 +2004,7 @@ void RailGame::draw_original_hud() {
     }
     UiNode *boss = hud_node("EnemyHud");
     if (boss) boss->on = false;
-    if (boss && phase_ == Boss && boss_enemy_ >= 0) {
+    if (boss && phase_ == Boss && boss_enemy_ >= 0 && warn_t_ < 0) {
         const EnemyRt &b = enemies_[boss_enemy_];
         int hp = 0, max_hp = 0;
         for (size_t u = 0; u < b.units.size(); u++) {
@@ -2018,7 +2107,7 @@ void RailGame::draw_overlay() {
             }
         }
     }
-    if (phase_ == Warning) {
+    if (phase_ == Warning && !warn_) {
         if (std::fmod(phase_time_, 0.5f) < 0.35f) {
             panel(90);
             draw::text(SCREEN_W / 2, SCREEN_H / 2 + 18, RGBA8(255, 60, 80, 255), 2.4f, "WARNING", 1);

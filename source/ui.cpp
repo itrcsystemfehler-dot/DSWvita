@@ -1,6 +1,7 @@
 #include "ui.hpp"
 
 #include <algorithm>
+#include <set>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -349,6 +350,25 @@ UiNode *Ui::find(const std::string &path) {
         return slash == std::string::npos ? &r : r.find(path.substr(slash + 1));
     }
     return nullptr;
+}
+
+int Ui::preload(UiNode *root, bool with_clips) {
+    std::set<std::string> names;
+    std::function<void(UiNode &)> walk = [&](UiNode &n) {
+        if (!n.sprite.empty()) names.insert(n.sprite);
+        for (const std::string &f : n.frames) names.insert(f);
+        for (const std::string &f : n.bsprite) names.insert(f);
+        for (UiNode &c : n.children) walk(c);
+    };
+    if (root) walk(*root);
+    if (with_clips)
+        for (const auto &c : clips_)
+            for (const auto &tr : c.second.tracks)
+                for (const auto &k : tr.sprites) names.insert(k.second);
+    int loaded = 0;
+    for (const std::string &s : names)
+        if (!s.empty() && tex(s)) loaded++;
+    return loaded;
 }
 
 const Texture *Ui::tex(const std::string &name) {
