@@ -120,6 +120,7 @@ private:
         // shots pierce the clothes: every garment they cross is hit once
         int cloth_hit[6] = {};
         int ncloth = 0;
+        int cone = -1;  // spread shot: the five beams are one BulletPlayer_FJ_Cone
         // magnetic shot: enemies that entered its circle, and their pushes
         const void *seen[8] = {};
         int nseen = 0;
@@ -149,6 +150,15 @@ private:
         const char *sprite;
     };
     std::vector<Puff> puffs_;
+    // BulletPlayer_FJ_Cone: 5 beams; every garment it flies into takes one
+    // hit and costs a beam, the cone is gone without beams
+    struct Cone {
+        int beams = 0;
+        int cloth_hit[6] = {};
+        int ncloth = 0;
+    };
+    Cone cones_[64];
+    int cone_next_ = 0;
     float glitch_emit_ = 0;
     float glitch_fx_t_ = -1;  // the 0.5 s picture glitch when the speed glitch goes on or off
     void update_puffs(float dt);
@@ -157,7 +167,14 @@ private:
     void draw_waifu();
     void draw_special_bar();
     bool waifu_cleared_ = false, waifu_ring_ = false;
-    bool bomb_hearts_ = false;  // the ring of the waifu special: hearts around the screen centre
+    bool bomb_hearts_ = false;
+    // PlayerSpecialSummerSale: the bomb of the bonus girls 3 and 10 (money
+    // rain over the whole screen, 1.5 s)
+    bool money_ = false;
+    float money_t_ = -1;
+    float money_emit_ = 0;
+    void update_money(float dt);
+    void kill_all_normal();  // the ring of the waifu special: hearts around the screen centre
     struct Coin {
         float x, y, vx, vy, age;
     };

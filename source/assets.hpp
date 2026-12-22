@@ -44,7 +44,11 @@ public:
     // while the game keeps drawing (loading screens stay animated). poll()
     // takes the finished ones; texture() of a requested picture waits for it,
     // so a picture never shows up late.
-    void request(const std::string &name);
+    // keep: the picture stays loaded between stages (HUD)
+    void request(const std::string &name, bool keep = false);
+    // Without waiting: the picture when it is loaded, otherwise it is
+    // requested in the background and nullptr comes back for now.
+    const Texture *texture_now(const std::string &name);
     void poll();
     bool busy();
     int requested_total() const { return requested_total_; }
@@ -66,6 +70,7 @@ private:
     std::map<std::string, bool> failed_;
 
     std::string texture_path(const std::string &name);
+    std::string resolve(const std::string &raw) const;
     void store(const std::string &name, vita2d_texture *tex);
     void worker();
     struct Job {

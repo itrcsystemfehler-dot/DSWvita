@@ -767,6 +767,7 @@ void App::load_original_menu() {
         return;
     }
     ui_ = new Ui(assets_);
+    ui_->set_async(true);  // menu pictures load in the background: no stops
     std::string err;
     if (!ui_->load(path, err)) {
         log_printf("menu: %s", err.c_str());
