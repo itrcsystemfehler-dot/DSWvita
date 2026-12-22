@@ -70,6 +70,7 @@ private:
     std::map<std::string, bool> failed_;
 
     std::string texture_path(const std::string &name);
+    std::string resolve(const std::string &raw) const;
     void store(const std::string &name, vita2d_texture *tex);
     void worker();
     struct Job {

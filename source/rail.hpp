@@ -167,7 +167,14 @@ private:
     void draw_waifu();
     void draw_special_bar();
     bool waifu_cleared_ = false, waifu_ring_ = false;
-    bool bomb_hearts_ = false;  // the ring of the waifu special: hearts around the screen centre
+    bool bomb_hearts_ = false;
+    // PlayerSpecialSummerSale: the bomb of the bonus girls 3 and 10 (money
+    // rain over the whole screen, 1.5 s)
+    bool money_ = false;
+    float money_t_ = -1;
+    float money_emit_ = 0;
+    void update_money(float dt);
+    void kill_all_normal();  // the ring of the waifu special: hearts around the screen centre
     struct Coin {
         float x, y, vx, vy, age;
     };

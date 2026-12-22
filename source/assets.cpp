@@ -113,10 +113,17 @@ const Texture *Assets::texture(const std::string &name) {
     return it != cache_.end() ? &it->second : nullptr;
 }
 
+// A manifest name as written wins; otherwise the same name in other case
+// (girl_12 and GIRL_12 are different pictures).
+std::string Assets::resolve(const std::string &raw) const {
+    if (!manifest_["textures"][raw].str().empty()) return raw;
+    auto low = lower_names_.find(lower(raw));
+    return low == lower_names_.end() ? raw : low->second;
+}
+
 void Assets::request(const std::string &raw, bool keep) {
     if (raw.empty()) return;
-    auto low = lower_names_.find(lower(raw));
-    const std::string &name = low == lower_names_.end() ? raw : low->second;
+    const std::string name = resolve(raw);
     if (keep) persistent_[name] = true;
     if (cache_.count(name) || failed_.count(name) || pending_.count(name)) return;
     std::string path = texture_path(name);
@@ -296,8 +303,7 @@ const Texture *Assets::texture_now(const std::string &raw) {
     if (raw.empty()) return nullptr;
     auto r = resolved_.find(raw);
     if (r != resolved_.end()) return r->second;
-    auto low = lower_names_.find(lower(raw));
-    const std::string &name = low == lower_names_.end() ? raw : low->second;
+    const std::string name = resolve(raw);
     auto it = cache_.find(name);
     if (it != cache_.end()) {
         resolved_[raw] = &it->second;
@@ -314,8 +320,7 @@ const Texture *Assets::find_texture(const std::string &name) {
     if (name.empty()) return nullptr;
     auto r = resolved_.find(name);
     if (r != resolved_.end()) return r->second;
-    auto it = lower_names_.find(lower(name));
-    const Texture *t = texture(it == lower_names_.end() ? name : it->second);
+    const Texture *t = texture(resolve(name));
     resolved_[name] = t;
     return t;
 }

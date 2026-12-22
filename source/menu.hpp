@@ -55,7 +55,7 @@ private:
     enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Map, Info, OneHand, Bike, Special, GameMode, Launch, GalleryGrid };
     struct Girl {
         int stage = 0;
-        std::string name, map_name, card_name, logo, job, blood, tags, description;
+        std::string name, map_name, card_name, logo, card, job, blood, tags, description;
         int stars_needed = 0;
         bool bonus = false, dlc = false;
         std::string avatar;  // selectorSprite (gallery tile)
@@ -153,6 +153,7 @@ private:
     bool unlocked(int girl) const;
     int girls_unlocked() const;
     int next_needed() const;
+    static std::string card_picture(const Girl &g) { return g.card.empty() ? g.logo : g.card; }
     void fill_card(const std::string &card_path, int girl);
     void fill_girl();
 

@@ -112,6 +112,14 @@ OriginalMenu::OriginalMenu(Assets &assets, Ui &ui, const GameData &data, MenuPro
         if (x.map_name.find(',') != std::string::npos) x.map_name = x.map_name.substr(0, x.map_name.find(','));
         x.card_name = card_name(g["achievKey"].str(), g["girlName"].str());
         x.logo = g["logo"].str();
+        // the phone shows the girl's card (arrCardsHDMat, always dressed),
+        // never the logo or a stage picture. Four cards are missing from the
+        // manifest or have a name taken by another picture: CARD_GIRL_N in
+        // gfx/extra (v14 update).
+        x.card = g["cardTexture"].str();
+        for (char &c : x.card)
+            if (c == ' ') c = '_';
+        if (x.card == "GIRL_10" || x.card == "GIRL_11" || x.card == "GIRL_12" || x.card == "GIRL_21") x.card = "CARD_" + x.card;
         x.job = upper(g["job_en"].str());
         x.blood = g["bloodType_en"].str();
         x.tags = unescape(g["tag_en"].str());
@@ -602,9 +610,8 @@ int OriginalMenu::next_needed() const {
 void OriginalMenu::fill_card(const std::string &card, int girl) {
     if (girl < 0 || girl >= static_cast<int>(girls_.size())) return;
     Girl &g = girls_[girl];
-    if (g.logo.empty() && prog_.stage_preview) g.logo = prog_.stage_preview(g.stage);
     set_text(card + "/Txt_GirlName", g.card_name);
-    set_sprite(card + "/Img_Girl", g.logo);
+    set_sprite(card + "/Img_Girl", card_picture(g));
     if (card == CARD) {
         bool locked = !unlocked(girl);
         show(card + "/TinderLockedGirl", locked);
@@ -644,7 +651,6 @@ void OriginalMenu::fill_girl() {
     if (map_) {
         const std::string st = MCARD + "/GirlStatus_MainGame";
         Girl &gm = girls_[girl_];
-        if (gm.logo.empty() && prog_.stage_preview) gm.logo = prog_.stage_preview(gm.stage);
         set_text(st + "/Txt_GirlName", upper(gm.map_name));
         if (UiNode *nm = n(st + "/Txt_GirlName", false)) {
             // Best Fit up to 80: the name is about 1.6 times as tall as age and job
@@ -660,7 +666,7 @@ void OriginalMenu::fill_girl() {
         show(st + "/Txt_GirlBloodType", !gm.dlc);
         show(st + "/DlcAcademy_Img", gm.dlc);
         set_text(st + "/Txt_GirlJob", gm.job);
-        set_sprite(MCARD + "/Img_Girl", gm.logo);
+        set_sprite(MCARD + "/Img_Girl", card_picture(gm));
         show(MCARD + "/TinderLockedGirl", !unlocked(girl_));
         set_text(MCARD + "/TinderLockedGirl/NormalBlock/Txt_GirlsUnlocked", std::to_string(gm.stars_needed));
         const std::string pc = MINFO + "/GirlInfo_PointsAndCloth";
@@ -693,7 +699,7 @@ void OriginalMenu::fill_girl() {
     show(GI + "/BloodType/DlcAcademy_Img", g.dlc);
     show(GI + "/BloodType/txtBloodType", !g.dlc);
     set_text(GI + "/Job/txtJobGirl", g.job);
-    set_sprite(GI + "/Picture/imgGirl", g.logo);
+    set_sprite(GI + "/Picture/imgGirl", card_picture(g));
     show(GI + "/Picture/BonusDate", g.stage == 3);
     show(GI + "/Picture/DoubleDate", g.stage == 6);
 }

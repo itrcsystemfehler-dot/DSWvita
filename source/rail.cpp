@@ -181,6 +181,11 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const 
     waifu_t_ = -1;
     waifu_cleared_ = waifu_ring_ = false;
     bomb_hearts_ = false;
+    // the original swaps the bomb for the money rain only for Gisele (3) and
+    // Arouse-chan (10); Shannon keeps the normal bomb
+    money_ = opts_.money && (stage->index == 3 || stage->index == 10);
+    money_t_ = -1;
+    money_emit_ = 0;
     puffs_.clear();
     glitch_emit_ = 0;
     glitch_fx_t_ = -1;
@@ -330,6 +335,8 @@ void RailGame::preload() {
                 for (const auto &k : kv.second.sprites) add(k.second);
     for (const PowerUpDef &p : st_->powerups) add(p.sprite);
     add("SHOOT_3_66e724");  // the bomb's ring
+    for (const char *s : {"ASSISTANT_1", "ASSISTANT_2", "ASSISTANT_3", "ASSISTANT_4", "MISSILE_SHOT_31e93d", "SHOOT_9"})
+        add(s);
     for (const GameData::Assistant &a : data_.assistants) {
         add(a.bullet_sprite);
         add(a.trail_sprite);
@@ -341,6 +348,7 @@ void RailGame::preload() {
         add(s);
     for (const char *s : {"FRONT", "STAR_BAR", "STAR_BAR_EMPTY"}) add(s);
     // the pictures of the chosen special
+    if (money_) add("MONEY_RAIN"), add("MONEY_Flat");
     switch (opts_.money ? bikes::Bomb : opts_.special) {
         case bikes::Slow:
             for (const char *s : {"BAR_EMPTY_2", "BAR_FILL_1"}) add(s);
@@ -349,7 +357,7 @@ void RailGame::preload() {
             for (const char *s : {"BAR_EMPTY_2", "BAR_FILL_1", "SPEED_PARTICLE", "GLITCH"}) add(s);
             break;
         case bikes::Ball:
-            for (const char *s : {"explosion_2_00", "SHOOT_TRAIL_BALL"}) add(s);
+            for (const char *s : {"explosion_2", "explosion_2_00", "SHOOT_TRAIL_BALL"}) add(s);
             break;
         case bikes::Waifu:
             for (const char *s : {"PW", "PA", "PI", "PF", "PU", "PH"}) add(s);
@@ -704,6 +712,7 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
         update_coins(dt);
     }
     update_sparks(dt);
+    update_money(dt);
     update_puffs(dt);
     update_booms(dt);
     update_bomb(dt);
@@ -856,7 +865,21 @@ void RailGame::use_special() {
     }
     bullets_to_coins();
     volleys_.clear();
-    if (sp == bikes::Bomb && !opts_.money) {
+    if (sp == bikes::Bomb && money_) {
+        // money rain; the enemies and bullets go now and once more after 1 s
+        money_t_ = 0;
+        money_emit_ = 0;
+        kill_all_normal();
+        // prewarmed: the rain already fills the screen
+        for (int i = 0; i < 200; i++) {
+            float age = rnd() * 1.47f;
+            puffs_.push_back({-8.5f + rnd() * 17, 4.9f - 0.5f * 9.81f / UNIT_SCALE * age * age, 0,
+                              -9.81f / UNIT_SCALE * age, 1.47f - age, 1.47f, 1.09f, rnd() * 360, C_WHITE, 1.0f,
+                              "MONEY_RAIN"});
+        }
+        return;
+    }
+    if (sp == bikes::Bomb) {
         bomb_t_ = 0;
         bomb_x_ = px_;
         bomb_y_ = py_;
@@ -866,11 +889,35 @@ void RailGame::use_special() {
     }
     flash_screen_ = 1;
     shake_ = 0.4f;
+    kill_all_normal();
+}
+
+void RailGame::kill_all_normal() {
     for (EnemyRt &e : enemies_) {
         if (e.state != 2 || e.def->boss || e.def->miniboss || e.def->phase == 1) continue;
         for (UnitRt &u : e.units)
             if (u.alive) kill_unit(e, u, true);
     }
+}
+
+void RailGame::update_money(float dt) {
+    if (money_t_ < 0) return;
+    float t0 = money_t_;
+    money_t_ += dt;
+    // the collider covers the screen for the whole 1.5 s
+    kill_all_normal();
+    if (t0 < 1.0f && money_t_ >= 1.0f) {
+        bullets_to_coins();
+        volleys_.clear();
+    }
+    // 200 notes a second from above the screen, gravity 1, 1.47 s
+    money_emit_ += dt * 200;
+    while (money_emit_ >= 1) {
+        money_emit_ -= 1;
+        puffs_.push_back({-8.5f + rnd() * 17, 4.9f, 0, -0.67f / UNIT_SCALE, 1.47f, 1.47f, 1.09f, rnd() * 360, C_WHITE,
+                          1.0f, "MONEY_RAIN"});
+    }
+    if (money_t_ >= 1.5f) money_t_ = -1;
 }
 
 // A full bar: one more charge.
@@ -989,7 +1036,7 @@ void RailGame::update_balls(float dt) {
             float k = rnd();
             unsigned c = RGBA8(255, static_cast<int>(255 * (1 - k)), static_cast<int>(255 * (1 - k)), 255);
             puffs_.push_back({b.x, b.y, std::cos(a) * sp, std::sin(a) * sp, 0.4f, 0.4f, 1.7f / UNIT_SCALE, rnd() * 360, c,
-                              0.26f, "explosion_2_00"});
+                              0.26f, tex("explosion_2") ? "explosion_2" : "explosion_2_00"});
         }
         // trail points (newest first)
         for (int k = std::min(b.ntrail, 15); k > 0; k--) {
@@ -1015,6 +1062,7 @@ void RailGame::update_puffs(float dt) {
     for (size_t i = 0; i < puffs_.size();) {
         Puff &p = puffs_[i];
         p.life -= dt;
+        if (p.sprite[0] == 'M') p.vy -= 9.81f / UNIT_SCALE * dt;  // the money falls (gravity 1)
         p.x += p.vx * dt;
         p.y += p.vy * dt;
         if (p.life <= 0) {
@@ -1024,7 +1072,7 @@ void RailGame::update_puffs(float dt) {
             i++;
         }
     }
-    if (puffs_.size() > 400) puffs_.erase(puffs_.begin(), puffs_.begin() + (puffs_.size() - 400));
+    if (puffs_.size() > 700) puffs_.erase(puffs_.begin(), puffs_.begin() + (puffs_.size() - 700));
 }
 
 void RailGame::draw_puffs() {
@@ -1033,6 +1081,7 @@ void RailGame::draw_puffs() {
         const Texture *t = tex(p.sprite);
         if (!t) continue;
         float w = p.size * PX, h = w;
+        if (p.sprite[0] == 'e') w = h = p.size * PX * (0.3f + 0.7f * k);  // the ball's fire shrinks
         if (t->w > 0 && t->h > 0) h = w * t->h / t->w;
         sprite(p.sprite, sx(p.x), sy(p.y), w, h, p.rot, with_alpha(p.color, p.alpha * k));
     }
@@ -2255,7 +2304,13 @@ void RailGame::draw_player() {
             sprite(a.trail_sprite, sx(s.x + bx * back), sy(s.y + by * back), a.trail_w * PX, a.trail_h * PX,
                    a.trail_rot + s.rot, a.trail_color);
         }
-        if (!a.bullet_sprite.empty() && tex(a.bullet_sprite)) {
+        if (a.name == "Missile" && tex("MISSILE_SHOT_31e93d")) {
+            // MISSILE_SHOT_31e93d 0.6 x 0.6, tint 0.84/0.86/0.86 (MISSILE_SHOT is the Nekomimi one)
+            sprite("MISSILE_SHOT_31e93d", x, y, 0.6f * PX, 0.6f * PX, a.bullet_rot + s.rot, RGBA8(214, 220, 220, 255));
+        } else if (a.name == "Laser" && tex("SHOOT_9")) {
+            // SHOOT_9 0.84 x 2.34, turned by 180 degrees, pink
+            sprite("SHOOT_9", x, y, 0.84f * PX, 2.34f * PX, 180 + s.rot, RGBA8(255, 0, 185, 255));
+        } else if (!a.bullet_sprite.empty() && tex(a.bullet_sprite)) {
             sprite(a.bullet_sprite, x, y, a.bullet_w * PX, a.bullet_h * PX, a.bullet_rot + s.rot, a.bullet_color);
         } else {
             // the machine gun's shot is only its trail: a thin bright line
@@ -2263,8 +2318,17 @@ void RailGame::draw_player() {
         }
     }
     const Texture *shot_tex = tex(shot_sprite_);
+    // the bonus stage: every beam is a MONEY_Flat note of 0.6 x 0.6
+    const bool notes = money_ && tex("MONEY_Flat");
     for (const Shot &s : shots_) {
         float x = sx(s.x), y = sy(s.y);
+        if (notes) {
+            static const float kOff[3] = {0, -0.31f, 0.3f};
+            int n = s.kind == 1 ? 1 : s.beams;
+            for (int b = 0; b < n; b++)
+                sprite("MONEY_Flat", x + kOff[b] * PX, y, 0.6f * PX, 0.6f * PX, 0, C_WHITE);
+            continue;
+        }
         if (!shot_tex) {
             draw::rect(x - 2, y - 14, 4, 28, RGBA8(180, 240, 255, 255));
             continue;
@@ -2303,12 +2367,45 @@ void RailGame::draw_player() {
             sprite("SHOOT_TRAIL_BALL", sx((x0 + x1) / 2), sy((y0 + y1) / 2), len * PX + 1, 0.4f * PX * (1 - age / 0.5f), ang,
                    with_alpha(C_WHITE, 1 - age / 0.5f));
         }
-        // the ball itself is made of particles (draw_puffs); without its
-        // picture a plain dot
-        if (!tex("explosion_2_00")) vita2d_draw_fill_circle(sx(b.x), sy(b.y), 22, RGBA8(255, 140, 140, 200));
+        // the ball: a white wireframe sphere (Unity sphere mesh with a
+        // wireframe shader), 2 world units wide, turning as it rolls; the
+        // fire particles around it come from draw_puffs
+        float cx = sx(b.x), cy = sy(b.y), r = 1.0f / UNIT_SCALE * PX;
+        unsigned wc = RGBA8(255, 255, 255, 230);
+        constexpr int kSeg = 20;
+        auto ring = [&](float kx, float ky, float oy) {
+            for (int i = 0; i < kSeg; i++) {
+                float a0 = i * 2 * 3.14159265f / kSeg, a1 = (i + 1) * 2 * 3.14159265f / kSeg;
+                vita2d_draw_line(cx + std::cos(a0) * r * kx, cy + oy + std::sin(a0) * r * ky, cx + std::cos(a1) * r * kx,
+                                 cy + oy + std::sin(a1) * r * ky, wc);
+            }
+        };
+        ring(1, 1, 0);
+        float spin = b.age * 4;
+        for (int m = 0; m < 3; m++) ring(std::fabs(std::cos(spin + m * 1.0472f)), 1, 0);  // meridians
+        for (float lat : {-0.5f, 0.5f}) {
+            float w = std::sqrt(1 - lat * lat) * r;
+            vita2d_draw_line(cx - w, cy + lat * r, cx + w, cy + lat * r, wc);  // parallels
+        }
     }
     for (const Helper &h : helpers_) {
         if (!h.as) continue;
+        // the drones of PlayerAssistent (not the picture of the box)
+        struct Look {
+            const char *type, *sprite;
+            float w, h;
+        };
+        static const Look kLooks[] = {{"Missile", "ASSISTANT_2", 0.92f, 1.0f},
+                                      {"Laser", "ASSISTANT_1", 0.909f, 0.79f},
+                                      {"MachineGun", "ASSISTANT_3", 0.909f, 0.79f},
+                                      {"SaberRay", "ASSISTANT_4", 0.92f, 0.76f}};
+        const Look *look = nullptr;
+        for (const Look &l : kLooks)
+            if (h.as->name == l.type && tex(l.sprite)) look = &l;
+        if (look) {
+            sprite(look->sprite, sx(h.x), sy(h.y), look->w * PX, look->h * PX, 0, C_WHITE);
+            continue;
+        }
         sprite(h.sprite, sx(h.x), sy(h.y), 0.7f * PX, 0.7f * PX, 0, C_WHITE);
         if (!tex(h.sprite)) draw::frame(sx(h.x) - 14, sy(h.y) - 14, 28, 28, h.as->text_color, 2);
     }
