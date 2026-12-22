@@ -113,10 +113,11 @@ const Texture *Assets::texture(const std::string &name) {
     return it != cache_.end() ? &it->second : nullptr;
 }
 
-void Assets::request(const std::string &raw) {
+void Assets::request(const std::string &raw, bool keep) {
     if (raw.empty()) return;
     auto low = lower_names_.find(lower(raw));
     const std::string &name = low == lower_names_.end() ? raw : low->second;
+    if (keep) persistent_[name] = true;
     if (cache_.count(name) || failed_.count(name) || pending_.count(name)) return;
     std::string path = texture_path(name);
     if (path.empty()) return;  // texture() logs it when it is really used
@@ -289,6 +290,24 @@ Assets::~Assets() {
     for (int i = 0; i < kWorkers; i++)
         if (thread_[i].joinable()) thread_[i].join();
 #endif
+}
+
+const Texture *Assets::texture_now(const std::string &raw) {
+    if (raw.empty()) return nullptr;
+    auto r = resolved_.find(raw);
+    if (r != resolved_.end()) return r->second;
+    auto low = lower_names_.find(lower(raw));
+    const std::string &name = low == lower_names_.end() ? raw : low->second;
+    auto it = cache_.find(name);
+    if (it != cache_.end()) {
+        resolved_[raw] = &it->second;
+        return &it->second;
+    }
+    if (failed_.count(name)) return nullptr;
+    request(name);
+    // no loader thread or not in the manifest: the normal (waiting) way
+    if (!pending_.count(name)) return find_texture(raw);
+    return nullptr;
 }
 
 const Texture *Assets::find_texture(const std::string &name) {

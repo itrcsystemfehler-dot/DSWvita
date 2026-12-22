@@ -352,7 +352,7 @@ UiNode *Ui::find(const std::string &path) {
     return nullptr;
 }
 
-int Ui::preload(UiNode *root, bool with_clips) {
+int Ui::preload(UiNode *root, bool with_clips, bool keep) {
     std::set<std::string> names;
     std::function<void(UiNode &)> walk = [&](UiNode &n) {
         if (!n.sprite.empty()) names.insert(n.sprite);
@@ -370,9 +370,9 @@ int Ui::preload(UiNode *root, bool with_clips) {
         if (s.empty()) continue;
         // Lens1..3: see tex()
         if (s.size() == 5 && s.compare(0, 4, "Lens") == 0 && s[4] >= '1' && s[4] <= '3')
-            assets_.request(std::string("FUNDO_LENS_FLARE_") + s[4]);
+            assets_.request(std::string("FUNDO_LENS_FLARE_") + s[4], keep);
         else
-            assets_.request(s);
+            assets_.request(s, keep);
         loaded++;
     }
     return loaded;
@@ -383,7 +383,7 @@ const Texture *Ui::tex(const std::string &name) {
     // intro: their texture is FUNDO_LENS_FLARE_N
     if (name.size() == 5 && name.compare(0, 4, "Lens") == 0 && name[4] >= '1' && name[4] <= '3')
         return assets_.find_texture(std::string("FUNDO_LENS_FLARE_") + name[4]);
-    return assets_.find_texture(name);
+    return async_ ? assets_.texture_now(name) : assets_.find_texture(name);
 }
 
 Ui::Xf Ui::child_xf(const Xf &p, UiNode *pn, UiNode *n) {
@@ -627,6 +627,7 @@ bool Ui::trigger(UiNode *n, const std::string &name) {
         for (const UiController::Trans &t : list)
             if (std::find(t.on.begin(), t.on.end(), name) != t.on.end()) {
                 set_state(n, t.to);
+                if (n->on && n->seen != frame_) n->keep_state = true;  // fresh at its next update
                 return true;
             }
         return false;
@@ -714,10 +715,12 @@ void Ui::update_rec(UiNode *n, float dt) {
     if (!n->on) return;
     bool fresh = n->seen + 1 != frame_;  // (re)enabled: effects start again
     n->seen = frame_;
+    bool keep = n->keep_state;
+    n->keep_state = false;
 
     if (n->ctrl) {
         if (fresh) {
-            set_state(n, n->anim_auto ? n->ctrl->start : std::string());
+            if (!keep) set_state(n, n->anim_auto ? n->ctrl->start : std::string());
             n->sel_anim = -1;
             if (!n->skin_trigger.empty()) trigger(n, n->skin_trigger);
         }

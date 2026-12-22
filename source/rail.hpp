@@ -120,6 +120,7 @@ private:
         // shots pierce the clothes: every garment they cross is hit once
         int cloth_hit[6] = {};
         int ncloth = 0;
+        int cone = -1;  // spread shot: the five beams are one BulletPlayer_FJ_Cone
         // magnetic shot: enemies that entered its circle, and their pushes
         const void *seen[8] = {};
         int nseen = 0;
@@ -149,6 +150,15 @@ private:
         const char *sprite;
     };
     std::vector<Puff> puffs_;
+    // BulletPlayer_FJ_Cone: 5 beams; every garment it flies into takes one
+    // hit and costs a beam, the cone is gone without beams
+    struct Cone {
+        int beams = 0;
+        int cloth_hit[6] = {};
+        int ncloth = 0;
+    };
+    Cone cones_[64];
+    int cone_next_ = 0;
     float glitch_emit_ = 0;
     float glitch_fx_t_ = -1;  // the 0.5 s picture glitch when the speed glitch goes on or off
     void update_puffs(float dt);

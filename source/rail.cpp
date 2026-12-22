@@ -371,7 +371,7 @@ void RailGame::preload() {
     if (hud_) {
         bool clips = true;
         for (UiNode *r : {hud_root_, hud_skip_, trans_root_, pause_root_}) {
-            ui += hud_->preload(r, clips);
+            ui += hud_->preload(r, clips, true);  // the same in every stage: kept
             clips = false;
         }
     }
@@ -755,11 +755,15 @@ void RailGame::update_player(float dt, const Input &in) {
         float y = py_ + 0.2f;
         switch (opts_.bike) {
             case 1:
-                // spread: five beams in a fan of -100..-80 degrees
+                // spread: five beams in a fan of -100..-80 degrees, one cone
+                cone_next_ = (cone_next_ + 1) % 64;
+                cones_[cone_next_] = Cone();
+                cones_[cone_next_].beams = 5;
                 for (int k = -2; k <= 2; k++) {
                     float ang = k * 5 * DEG;
                     shots_.push_back({px_ + k * 0.2f, y, std::sin(ang) * BULLET_SPEED, std::cos(ang) * BULLET_SPEED, 1, 1,
                                       0, nullptr, -1});
+                    shots_.back().cone = cone_next_;
                 }
                 break;
             case 2:
@@ -805,8 +809,8 @@ void RailGame::use_special() {
         if (hud_) {
             UiNode *fx = hud_node(sp == bikes::Slow ? "SlowMotion" : "SpecialGlitch");
             if (fx) {
+                // the clip switches the parts on and off again (DisableThis)
                 fx->on = true;
-                for (UiNode &c : fx->children) c.on = true;
                 hud_->restart(fx);
                 hud_->trigger(fx, "GoScale");
                 if (UiNode *a = hud_node("SpecialGlitch/SpeedGlitch_Anim")) {
@@ -1220,7 +1224,22 @@ void RailGame::update_shots(float dt) {
         // as in the original the clothes never stop a shot: each garment it
         // flies into takes one hit and costs one of its beams, the rest flies
         // on to the enemies behind or on the clothes
-        if (!gone) {
+        if (!gone && s.cone >= 0) {
+            Cone &c = cones_[s.cone];
+            if (c.beams <= 0) {
+                gone = true;
+            } else {
+                int id = hit_clothes(s.x + cam_x_, s.y + cam_y_, c.cloth_hit, c.ncloth, kClothDamage[s.kind]);
+                if (id >= 0) {
+                    if (c.ncloth < 6) {
+                        c.cloth_hit[c.ncloth++] = id;
+                    } else {
+                        c.cloth_hit[5] = id;
+                    }
+                    if (--c.beams <= 0) gone = true;
+                }
+            }
+        } else if (!gone) {
             int id = hit_clothes(s.x + cam_x_, s.y + cam_y_, s.cloth_hit, s.ncloth, kClothDamage[s.kind]);
             if (id >= 0) {
                 if (s.ncloth < 6) {

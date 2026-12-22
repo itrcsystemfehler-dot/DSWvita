@@ -109,6 +109,9 @@ struct UiNode {
     float anim_t = 0;
     bool anim_auto = false;
     unsigned seen = 0;  // last update the node was active in
+    // triggered after being switched on, before its first update: the
+    // first update keeps that state (Unity: SetActive(true), then SetTrigger)
+    bool keep_state = false;
 
     std::vector<std::string> frames;
     float frame_dt = 0.1f, frame_t = 0;
@@ -184,7 +187,11 @@ public:
     // below root can show (its sprites, frame lists, selected looks) and
     // those of all animation clips, so that none is read from the memory card
     // in the middle of a stage. Returns the number of pictures requested.
-    int preload(UiNode *root, bool with_clips);
+    // keep: they stay loaded between stages
+    int preload(UiNode *root, bool with_clips, bool keep = false);
+    // Pictures that are not loaded yet are read in the background and show
+    // up a few frames later, instead of stopping the screen (menus).
+    void set_async(bool on) { async_ = on; }
 
     // Canvas position of a node's centre (world units) and the inverse for
     // a parent without rotation.
@@ -205,6 +212,7 @@ private:
     };
 
     Assets &assets_;
+    bool async_ = false;
     Json girls_;
     std::map<std::string, UiClip> clips_;
     std::map<std::string, UiController> ctrls_;
