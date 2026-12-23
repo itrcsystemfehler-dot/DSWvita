@@ -177,6 +177,9 @@ bool Assets::load_manifest(std::string &error) {
                static_cast<unsigned>(manifest_["textures"].size()),
                static_cast<unsigned>(manifest_["sounds"].size()),
                static_cast<unsigned>(manifest_["music"].size()));
+    std::string message;
+    if (packs_.open(data_path("packs/"), message)) soft_bc_ = file_exists(data_path("packs/software.txt"));
+    log_printf("%s%s", message.c_str(), soft_bc_ ? " (unpacked by the CPU: software.txt)" : "");
     return true;
 }
 
@@ -193,6 +196,69 @@ std::string Assets::texture_path(const std::string &name) {
         if (extra_.count(name + ".png")) rel = "gfx/extra/" + name + ".png";
     }
     return rel.empty() ? std::string() : data_path(rel);
+}
+
+// The PNG of a packed picture, without looking at the card.
+std::string Assets::fallback_path(const std::string &name) const {
+    std::string rel = manifest_["textures"][name].str();
+    return data_path(rel.empty() ? "gfx/extra/" + name + ".png" : rel);
+}
+
+// The unpacked bytes of a packed picture (malloc).
+unsigned char *Assets::read_packed(const PackEntry &e, unsigned long long *read_us) {
+    io_lock_.lock();
+    unsigned long long t0 = now_us();
+    unsigned char *stored = packs_.read_stored(e);
+    if (read_us) *read_us += now_us() - t0;
+    io_lock_.unlock();
+    return Packs::unpack(e, stored);
+}
+
+// RGBA of a picture wherever it is (malloc).
+unsigned char *Assets::load_rgba(const PackEntry *e, const std::string &path, unsigned &w, unsigned &h) {
+    if (e) {
+        unsigned char *raw = read_packed(*e), *rgba = nullptr;
+        if (raw && e->codec == PackEntry::Png) rgba = decode_png(raw, e->size, w, h);
+        if (raw && e->codec != PackEntry::Png) {
+            w = e->w;
+            h = e->h;
+            rgba = bc::to_rgba(raw, w, h, e->codec, false);
+        }
+        std::free(raw);
+        if (rgba) return rgba;
+    }
+    size_t size = 0;
+    io_lock_.lock();
+    unsigned char *file = read_whole(path, size);
+    io_lock_.unlock();
+    unsigned char *rgba = decode_png(file, size, w, h);
+    std::free(file);
+    return rgba;
+}
+
+// Fills j from its pack; false: take the PNG.
+bool Assets::load_packed(Job &j, unsigned long long *read_us) {
+    if (!j.pack) return false;
+    const PackEntry &e = *j.pack;
+    unsigned char *raw = read_packed(e, read_us);
+    if (!raw) return false;
+    if (e.codec == PackEntry::Png) {
+        j.rgba = decode_png(raw, e.size, j.w, j.h);
+    } else {
+        j.w = e.w;
+        j.h = e.h;
+        // the card and HUD diamond effects work on RGBA
+        const bool rgba = j.fx || soft_bc_;
+        j.codec = rgba ? 0 : e.codec;
+        j.rgba = rgba ? bc::to_rgba(raw, j.w, j.h, e.codec, false) : bc::swizzle(raw, j.w, j.h, e.codec);
+    }
+    std::free(raw);
+    if (!j.rgba) {
+        j.codec = 0;
+        return false;
+    }
+    j.bytes = j.codec ? bc::swizzled_size(j.w, j.h, j.codec) : static_cast<size_t>(j.w) * j.h * 4;
+    return true;
 }
 
 void Assets::list_extra() {
@@ -263,20 +329,16 @@ const Texture *Assets::texture(const std::string &name) {
         return it != cache_.end() ? &it->second : nullptr;
     }
 
-    std::string path = texture_path(name);
+    Job j;
+    j.pack = packs_.find(name);
+    std::string path = j.pack ? fallback_path(name) : texture_path(name);
     if (path.empty()) {
         log_printf("texture '%s' is not in manifest.json", name.c_str());
         failed_[name] = true;
         return nullptr;
     }
     // read in one piece like the loaders (one reader at a time)
-    Job j;
-    io_lock_.lock();
-    size_t size = 0;
-    unsigned char *file = read_whole(path, size);
-    io_lock_.unlock();
-    j.rgba = decode_png(file, size, j.w, j.h);
-    std::free(file);
+    if (!load_packed(j)) j.rgba = load_rgba(nullptr, path, j.w, j.h);
     store(name, j.rgba ? upload(j) : vita2d_load_PNG_file(path.c_str()));
     std::free(j.rgba);
     it = cache_.find(name);
@@ -309,7 +371,9 @@ void Assets::request_impl(const std::string &raw, bool keep, bool pin) {
     if (cache_.count(name) || failed_.count(name) || pending_.count(name)) return;
     std::string plain;
     const int kind = fx::kind(name, &plain);
-    std::string path = texture_path(kind ? resolve(plain) : name);
+    const std::string picture = kind ? resolve(plain) : name;
+    const PackEntry *pack = packs_.find(picture);
+    std::string path = pack ? fallback_path(picture) : texture_path(picture);
     if (path.empty()) {  // texture() logs it when it is really used
         pinned_.erase(name);
         return;
@@ -322,7 +386,8 @@ void Assets::request_impl(const std::string &raw, bool keep, bool pin) {
             return;
         }
         if (card->mask) {
-            j.mask = texture_path(card->mask);
+            j.mask_pack = packs_.find(card->mask);
+            j.mask = j.mask_pack ? fallback_path(card->mask) : texture_path(card->mask);
             if (j.mask.empty()) {
                 pinned_.erase(name);
                 return;
@@ -333,6 +398,7 @@ void Assets::request_impl(const std::string &raw, bool keep, bool pin) {
         j.col[2] = card->b;
     }
     j.fx = kind;
+    j.pack = pack;
     start_worker();
     if (!started_) {  // no loader thread: texture() loads it when needed
         pinned_.erase(name);
@@ -381,7 +447,39 @@ bool Assets::busy() {
     return !pending_.empty();
 }
 
+// DXT1/DXT5 straight to the GPU. vita2d only makes linear textures of its own
+// formats, so it gives the memory and the texture is set up anew on it.
+vita2d_texture *Assets::upload_blocks(const Job &j) {
+#ifdef __vita__
+    // The memory comes as a plain texture 2048 pixels (8 KB) wide, so even a
+    // 16 MB picture stays below the 4096 rows vita2d allows.
+    constexpr unsigned kRow = 2048;
+    const unsigned rows = static_cast<unsigned>((j.bytes + kRow * 4 - 1) / (kRow * 4));
+    vita2d_texture *t = vita2d_create_empty_texture_format(kRow, rows, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    void *dst = t ? vita2d_texture_get_datap(t) : nullptr;
+    if (dst) std::memcpy(dst, j.rgba, j.bytes);
+    int err = dst ? sceGxmTextureInitSwizzledArbitrary(
+                        &t->gxm_tex, dst,
+                        j.codec == PackEntry::Bc1 ? SCE_GXM_TEXTURE_FORMAT_UBC1_1BGR : SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR,
+                        j.w, j.h, 0)
+                  : -1;
+    if (err >= 0) return t;
+    if (t) vita2d_free_texture(t);
+    static bool told = false;
+    if (!told) log_printf("DXT texture %ux%u refused (0x%08X), using RGBA", j.w, j.h, static_cast<unsigned>(err));
+    told = true;
+#endif
+    Job plain;
+    plain.w = j.w;
+    plain.h = j.h;
+    plain.rgba = bc::to_rgba(j.rgba, j.w, j.h, j.codec, true);
+    vita2d_texture *p = plain.rgba ? upload(plain) : nullptr;
+    std::free(plain.rgba);
+    return p;
+}
+
 vita2d_texture *Assets::upload(const Job &j) {
+    if (j.codec) return upload_blocks(j);
     vita2d_texture *t = vita2d_create_empty_texture_format(j.w, j.h, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
     if (!t) return nullptr;
     unsigned char *dst = static_cast<unsigned char *>(vita2d_texture_get_datap(t));
@@ -444,6 +542,28 @@ void Assets::start_worker() {
 #endif
 }
 
+// Makes the prismatic picture (fx.hpp) of a loaded one, on the loader thread.
+void Assets::apply_fx(Job &j) {
+    unsigned w = 0, h = 0, mw = 0, mh = 0;
+    unsigned char *made = nullptr;
+    if (j.fx == 1) {
+        unsigned char *mask = j.mask.empty() ? nullptr : load_rgba(j.mask_pack, j.mask, mw, mh);
+        if (mask || j.mask.empty()) made = fx::make_card(j.rgba, j.w, j.h, mask, mw, mh, j.col, w, h);
+        std::free(mask);
+    } else {
+        made = fx::make_prism(j.rgba, j.w, j.h, w, h);
+    }
+    if (!made) {
+        j.fx = 0;  // the plain picture
+        return;
+    }
+    std::free(j.rgba);
+    j.rgba = made;
+    j.w = w;
+    j.h = h;
+    j.bytes = static_cast<size_t>(w) * h * 4;
+}
+
 void Assets::worker() {
     // decoded pictures waiting for the main thread plus those being decoded
     // stay under ~40 MB (the newlib heap is shared with the game); one
@@ -462,6 +582,43 @@ void Assets::worker() {
         if (!have) {
             nap();
             continue;
+        }
+        if (j.pack) {
+            // room first: the size is known from the index
+            const size_t bytes = j.pack->codec == PackEntry::Png || j.fx || soft_bc_
+                                     ? static_cast<size_t>(j.pack->w) * j.pack->h * 4
+                                     : bc::swizzled_size(j.pack->w, j.pack->h, j.pack->codec);
+            for (;;) {
+                lock_.lock();
+                size_t used = done_bytes_ + inflight_bytes_;
+                bool room = used == 0 || used + bytes <= kCap;
+                bool quit = stop_;
+                if (room || quit) inflight_bytes_ += bytes;
+                lock_.unlock();
+                if (room || quit) break;
+                nap();
+            }
+            unsigned long long read_us = 0, t0 = now_us();
+            // j.bytes stays 0 when the pack fails: the PNG way below counts anew
+            const bool ok = load_packed(j, &read_us);
+            if (ok && j.fx) apply_fx(j);
+            unsigned long long all_us = now_us() - t0;
+            lock_.lock();
+            inflight_bytes_ -= bytes;
+            if (ok) {
+                st_read_us_ += read_us;
+                st_decode_us_ += all_us - read_us;
+                st_file_bytes_ += j.pack->stored;
+                st_pixel_bytes_ += j.bytes;
+                st_pictures_++;
+                done_bytes_ += j.bytes;
+                done_.push_back(std::move(j));
+            }
+            lock_.unlock();
+            if (ok) continue;
+            lock_.lock();
+            st_pack_bad_++;  // logged by the main thread, the PNG is used
+            lock_.unlock();
         }
         // Only the PNG decoding happens here; the texture is made on the main
         // thread (poll), because vita2d and the GPU memory are not meant to be
@@ -507,34 +664,7 @@ void Assets::worker() {
         std::free(file);
         unsigned long long t2 = now_us();
         const size_t counted = j.bytes;
-        if (j.rgba && j.fx) {
-            unsigned w = 0, h = 0, mw = 0, mh = 0;
-            unsigned char *made = nullptr;
-            if (j.fx == 1) {
-                size_t msize = 0;
-                unsigned char *mfile = nullptr;
-                if (!j.mask.empty()) {
-                    io_lock_.lock();
-                    mfile = read_whole(j.mask, msize);
-                    io_lock_.unlock();
-                }
-                unsigned char *mask = decode_png(mfile, msize, mw, mh);
-                std::free(mfile);
-                if (mask || j.mask.empty()) made = fx::make_card(j.rgba, j.w, j.h, mask, mw, mh, j.col, w, h);
-                std::free(mask);
-            } else {
-                made = fx::make_prism(j.rgba, j.w, j.h, w, h);
-            }
-            if (made) {
-                std::free(j.rgba);
-                j.rgba = made;
-                j.w = w;
-                j.h = h;
-                j.bytes = static_cast<size_t>(w) * h * 4;
-            } else {
-                j.fx = 0;  // the plain picture
-            }
-        }
+        if (j.rgba && j.fx) apply_fx(j);
         lock_.lock();
         st_read_us_ += t1 - t0;
         st_open_us_ += open_us;
@@ -692,7 +822,8 @@ bool Assets::waiting_for(const std::string &raw) const { return pending_.count(r
 void Assets::log_load_stats(const char *what) {
     lock_.lock();
     unsigned long long rd = st_read_us_, op = st_open_us_, dec = st_decode_us_, fb = st_file_bytes_, pb = st_pixel_bytes_;
-    int n = st_pictures_;
+    int n = st_pictures_, bad = st_pack_bad_;
+    st_pack_bad_ = 0;
     st_read_us_ = st_open_us_ = st_decode_us_ = st_file_bytes_ = st_pixel_bytes_ = 0;
     st_pictures_ = 0;
     lock_.unlock();
@@ -701,6 +832,7 @@ void Assets::log_load_stats(const char *what) {
                "(both loaders added), textures %.2f s; %d prefetched dropped; free memory %d MB",
                what, n, fb / 1048576.0, pb / 1048576.0, rd / 1e6, op / 1e6, dec / 1e6, st_upload_us_ / 1e6, st_dropped_,
                mem == static_cast<size_t>(-1) ? -1 : static_cast<int>(mem >> 20));
+    if (bad) log_printf("packs: %d pictures could not be read, the PNGs were used", bad);
     st_upload_us_ = 0;
     st_dropped_ = 0;
 }

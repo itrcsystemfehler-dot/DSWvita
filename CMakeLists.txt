@@ -28,6 +28,7 @@ add_executable(${PROJECT_NAME}
     source/common.cpp
     source/json.cpp
     source/assets.cpp
+    source/pack.cpp
     source/audio.cpp
     source/input.cpp
     source/config.cpp
