@@ -96,6 +96,10 @@ private:
     // bike select: the preview ship shoots its pattern (screen pixels)
     struct PreviewShot {
         float x, y, vx, w, h;
+        float rot = 0;   // clockwise, radians, on top of "tip down"
+        float vy = 0;    // extra speed upwards (the spread group grows)
+        float age = 0;
+        bool grow = false;
     };
     std::vector<PreviewShot> shots_;
     float shot_cd_ = 0;
@@ -153,7 +157,7 @@ private:
     bool unlocked(int girl) const;
     int girls_unlocked() const;
     int next_needed() const;
-    static std::string card_picture(const Girl &g) { return g.card.empty() ? g.logo : g.card; }
+    static std::string card_picture(const Girl &g) { return g.card.empty() ? g.logo : "CARDFX_" + g.card; }
     void fill_card(const std::string &card_path, int girl);
     void fill_girl();
 

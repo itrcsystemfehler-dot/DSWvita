@@ -483,7 +483,16 @@ void Ui::draw_rec(UiNode *n, const Xf &xf, float vx, float vy) {
         unsigned col = with_alpha(mul_color(n->color, n->tint), xf.alpha * lens);
         const Texture *t = tex(n->sprite);
         if (t && t->w > 0 && t->h > 0) {
-            float scx = w / t->w, scy = h / t->h;
+            // ImageLerpColor stars of the start screen: a black picture with
+            // the material Particles/Additive (tint 0.228, the shader doubles
+            // it). Only its light is added, the black must not darken the sky.
+            const bool add = n->sprite == "FUNDO_STARS";
+            if (add) {
+                // the shader doubles the alpha as well (it stops at 1)
+                float a = std::min(1.0f, ((col >> 24) & 0xFF) / 255.0f * 2);
+                col = with_alpha(mul_color(col | 0xFF000000u, RGBA8(116, 116, 116, 255)), a);
+                vita2d_set_blend_mode_add(1);
+            }
             float amount = n->fill_x >= 0 ? n->fill_x : -1;
             if (n->uv_x != 0 || n->uv_y != 0) {
                 // scrolling material texture (UiMiddlePrismAnim): 3 tiles high,
@@ -497,13 +506,32 @@ void Ui::draw_rec(UiNode *n, const Xf &xf, float vx, float vy) {
                     vita2d_draw_texture_tint_scale(t->tex, cx - aw / 2, cy - ah / 2 + (i - off) * th, aw / t->w,
                                                    th / t->h, col);
                 clip_pop();
+            } else if (t->frames > 1) {
+                // prismatic picture (fx.hpp): fades from look to look
+                float at = std::fmod(fx_time_ * 0.8f, static_cast<float>(t->frames));
+                int f0 = std::min(t->frames - 1, static_cast<int>(at)), f1 = (f0 + 1) % t->frames;
+                // half a pixel inside, so that the neighbours do not shine in
+                auto look = [&](int f, unsigned c) {
+                    vita2d_draw_texture_part_tint_scale_rotate(t->tex, cx, cy, 0.5f, f * t->h + 0.5f, t->w - 1.0f, t->h - 1.0f,
+                                                               w / (t->w - 1.0f), h / (t->h - 1.0f), -xf.rot * DEG, c);
+                };
+                look(f0, col);
+                look(f1, with_alpha(col, at - f0));
             } else if (amount >= 0) {
                 amount = std::min(1.0f, amount);
-                vita2d_draw_texture_tint_part_scale(t->tex, cx - aw / 2, cy - ah / 2, 0, 0, t->w * amount, t->h,
-                                                    std::fabs(scx), std::fabs(scy), col);
+                float x = cx, y = cy, pw = aw, ph = ah;
+                t->place(x, y, pw, ph, 0);
+                // the filled part of the whole rectangle, as far as the picture reaches
+                if (t->cut) amount = std::min(1.0f, std::max(0.0f, (amount - t->cx) / t->cw));
+                if (amount > 0)
+                    vita2d_draw_texture_tint_part_scale(t->tex, x - pw / 2, y - ph / 2, 0, 0, t->w * amount, t->h, pw / t->w,
+                                                        ph / t->h, col);
             } else {
-                vita2d_draw_texture_tint_scale_rotate(t->tex, cx, cy, scx, scy, -xf.rot * DEG, col);
+                float x = cx, y = cy, pw = w, ph = h;
+                t->place(x, y, pw, ph, -xf.rot * DEG);
+                vita2d_draw_texture_tint_scale_rotate(t->tex, x, y, pw / t->w, ph / t->h, -xf.rot * DEG, col);
             }
+            if (add) vita2d_set_blend_mode_add(0);
         } else if (n->sprite.empty() && n->explicit_color) {
             // plain colour rect; a quarter turn swaps its sides (the black
             // frame lines of the selected difficulty are rotated by 90 degrees)
@@ -704,7 +732,10 @@ bool Ui::take_event(const std::string &name) {
 }
 
 void Ui::update(UiNode *root, float dt, bool new_frame) {
-    if (new_frame || frame_ == 0) frame_++;
+    if (new_frame || frame_ == 0) {
+        frame_++;
+        fx_time_ = std::fmod(fx_time_ + dt, 60.0f);  // 48 looks: a multiple of 3 and 4
+    }
     if (!root) return;
     for (UiNode *p = root->parent; p; p = p->parent)
         if (!p->on) return;

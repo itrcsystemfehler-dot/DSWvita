@@ -19,6 +19,16 @@ struct Texture {
     int w = 0;
     int h = 0;
     float scale = 1.0f;  // exported size / original game size (images may be shrunk)
+    // The picture's empty border was cut off (trims.hpp): it fills only the
+    // part cx, cy (from the bottom left), cw, ch of the rectangle Unity gives it.
+    bool cut = false;
+    float cx = 0, cy = 0, cw = 1, ch = 1;
+    // Looks below each other in the texture (fx.hpp); h is the height of one.
+    int frames = 1;
+
+    // Unity's rectangle (screen centre x, y, size w x h, y down, turned by rad
+    // clockwise) -> the rectangle of the picture itself. Negative w: mirrored.
+    void place(float &x, float &y, float &w, float &h, float rad) const;
 
     // Alpha at pixel (x, y) in texture space, 0 when out of range.
     unsigned alpha_at(int x, int y) const;
@@ -71,10 +81,13 @@ private:
 
     std::string texture_path(const std::string &name);
     std::string resolve(const std::string &raw) const;
-    void store(const std::string &name, vita2d_texture *tex);
+    void store(const std::string &name, vita2d_texture *tex, int frames = 1);
     void worker();
     struct Job {
         std::string name, path;
+        int fx = 0;               // fx::kind: the worker makes a prismatic picture of it
+        std::string mask;         // its second picture
+        float col[3] = {1, 1, 1};
         unsigned char *rgba = nullptr;  // decoded on the worker thread (malloc, freed after the upload)
         size_t bytes = 0;
         unsigned w = 0, h = 0;

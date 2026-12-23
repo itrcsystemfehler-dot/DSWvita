@@ -733,8 +733,9 @@ void OriginalMenu::update_shots(float dt) {
     for (size_t i = 0; i < shots_.size();) {
         PreviewShot &s = shots_[i];
         if (bike_ == 2 && aim && std::fabs(s.y - sy) < unit * 3) s.x += (sx > s.x ? 1 : -1) * unit * 1.8f * dt;
+        s.age += dt;
         s.x += s.vx * dt;
-        s.y -= speed * dt;
+        s.y -= (speed + s.vy) * dt;
         if (s.y < top) {
             shots_[i] = shots_.back();
             shots_.pop_back();
@@ -747,11 +748,21 @@ void OriginalMenu::update_shots(float dt) {
     shot_cd_ = 0.12f;
     float y = py - unit * 0.2f;
     if (bike_ == 1) {
-        for (int k = -2; k <= 2; k++)
-            shots_.push_back({px + k * 0.2f * unit, y, std::tan(k * 5 * 3.14159f / 180) * speed, 0.25f * unit, 0.15f * unit});
+        // one group that grows by 7 per second around its middle
+        for (int k = 0; k < bikes::kSpread; k++) {
+            const bikes::SpreadBeam &b = bikes::spread(k);
+            PreviewShot s{px + b.x * unit, y - b.y * unit, b.x * 7 * unit, b.wid * unit, b.len * unit};
+            s.rot = -(b.rot + 90) * 3.14159f / 180;
+            s.vy = b.y * 7 * unit;
+            s.grow = true;
+            shots_.push_back(s);
+        }
     } else {
-        float w = bike_ == 0 ? 1.0f : 0.333f, h = 0.333f;
-        for (float off : {-0.31f, 0.0f, 0.3f}) shots_.push_back({px + off * unit, y, 0, h * unit, w * unit});
+        for (int k = 0; k < 3; k++) {
+            static const float kOff[3] = {0.0f, -0.31f, 0.3f};
+            float w = bike_ == 0 ? (k ? 0.266f : 0.333f) : 0.45f, l = bike_ == 0 ? (k ? 0.8f : 1.0f) : (k ? 0.266f : 0.333f);
+            shots_.push_back({px + kOff[k] * unit, y + (k ? 0.082f * unit : 0), 0, w * unit, l * unit});
+        }
     }
 }
 
@@ -759,8 +770,9 @@ void OriginalMenu::draw_shots() {
     const Texture *t = assets_.find_texture(bikes::get(bike_).shot);
     for (const PreviewShot &s : shots_) {
         if (t && t->w > 0 && t->h > 0) {
-            // the texture points right: turned to fly up
-            vita2d_draw_texture_tint_scale_rotate(t->tex, s.x, s.y, s.h / t->w, s.w / t->h, -3.14159f / 2,
+            // the tip of the drop points right in the texture and down in flight
+            float k = s.grow ? std::min(4.0f, 1 + s.age * 7) : 1.0f;
+            vita2d_draw_texture_tint_scale_rotate(t->tex, s.x, s.y, s.h * k / t->w, s.w * k / t->h, 3.14159f / 2 + s.rot,
                                                   RGBA8(255, 255, 255, 255));
         } else {
             draw::rect(s.x - s.w / 2, s.y - s.h / 2, s.w, s.h, RGBA8(180, 240, 255, 255));

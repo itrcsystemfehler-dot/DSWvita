@@ -126,6 +126,7 @@ private:
         int nseen = 0;
         float push_t[4] = {};
         float push_dir[4] = {};
+        float len = 0, wid = 0, rot = 0;  // spread shot: size and turn of this beam
     };
     struct Ball {
         float x, y, vx, vy, age, hit_cd;
@@ -317,7 +318,24 @@ private:
     const Texture *tex(const std::string &name);
     void preload();
     void sprite(const std::string &name, float sx, float sy, float w, float h, float rot_deg, unsigned color,
-                bool flip = false);
+                bool flip = false, bool whole = true);
+    // whole: w x h is Unity's rectangle, the cut border included; false: the
+    // size of the picture itself (particles, sizes taken from the texture)
+    void sprite(const Texture *t, float sx, float sy, float w, float h, float rot_deg, unsigned color, bool flip = false,
+                bool whole = true);
+    // After a hit: the ship as a cyan shape in a pink ring with a spark.
+    const Texture *cyan_ship(const std::string &name);
+    std::map<std::string, Texture> cyan_;
+    void free_cyan();
+    void draw_shield();
+    bool shield_ = false;  // back after a hit (not the short time after GO!)
+    // SPEED GLITCH: the scene goes into a texture first and then to the
+    // screen with its colours apart, and torn while the effect starts or ends.
+    vita2d_texture *scene_ = nullptr;
+    bool scene_failed_ = false;
+    bool scene_begin();
+    void scene_end();
+    void draw_bullets();
 
     void set_path(const std::vector<Waypoint> &path, bool loop);
     void move_camera(float dt, float speed_mult);
