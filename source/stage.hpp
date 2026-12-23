@@ -197,7 +197,8 @@ struct GameData {
     };
     std::vector<Difficulty> difficulty;
     std::map<std::string, std::string> sound_clips;  // SoundManager keyword -> clip name
-    std::map<std::string, std::string> music_clips;  // MenuSound, GameSound0, BossSound ...
+    std::map<std::string, std::string> music_clips;  // MenuSound, GameSound0, BossSound, EndBoss0 ...
+    int end_boss_tracks = 0;                         // EndBoss0..n-1: SoundManager.arrEndbossClips
     std::map<std::string, Clip> clips;
     // PlayerAssistent: helpers that fly beside the ship after a power-up.
     struct Assistant {

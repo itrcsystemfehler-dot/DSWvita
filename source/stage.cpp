@@ -538,6 +538,9 @@ bool GameData::load(const std::string &dir, std::string &error) {
     }
     for (const auto &kv : g["sounds"]["effects"].members()) sound_clips[kv.first] = kv.second["clip"].str();
     for (const auto &kv : g["sounds"]["tracks"].members()) music_clips[kv.first] = kv.second["clip"].str();
+    end_boss_tracks = 0;
+    for (const Json &clip : g["sounds"]["end_boss"].items())
+        music_clips["EndBoss" + std::to_string(end_boss_tracks++)] = clip.str();
 
     text.clear();
     if (!read_file(dir + "anims.json", text)) {
