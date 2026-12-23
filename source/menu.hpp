@@ -53,9 +53,11 @@ public:
     // The stage of the girl whose info, bike or special page is open (her
     // stage can load in the background), -1 elsewhere.
     int girl_in_focus() const;
-    // Requests the pictures of the start view, the girl selection and its
-    // pages, so that they are ready before they are opened.
+    // Requests the pictures of the start view; preload_girl_pages() those of
+    // the girl selection and its pages (when it opens), so that they are
+    // ready before they are shown.
     void preload_pages();
+    void preload_girl_pages();
 
 private:
     enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Map, Info, OneHand, Bike, Special, GameMode, Launch, GalleryGrid };
@@ -78,6 +80,7 @@ private:
     float time_ = 0, screen_time_ = 0;
     int main_choice_ = 0, quit_choice_ = 0, option_choice_ = 0, sound_choice_ = 0, reset_choice_ = 0;
     int girl_ = 0;
+    bool girl_pages_ = false;  // their pictures were requested
     int difficulty_ = 2;
     int chosen_stage_ = -1;
     // pages between the info page and the game mode
