@@ -11,7 +11,11 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+#else
+#include <dirent.h>
 #endif
 
 #include <algorithm>
@@ -59,10 +63,12 @@ constexpr size_t kPrefetchReserve = 32u * 1024 * 1024;
 // On the Vita straight through sceIo: newlib's stdio asks the memory card
 // for a small block at a time, which made reading ten times slower than
 // decoding (v19 log: 14.7 MB in about 40 s).
-unsigned char *read_whole(const std::string &path, size_t &size) {
+unsigned char *read_whole(const std::string &path, size_t &size, unsigned long long *open_us = nullptr) {
     size = 0;
+    unsigned long long t0 = now_us();
 #ifdef __vita__
     SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
+    if (open_us) *open_us = now_us() - t0;
     if (fd < 0) return nullptr;
     SceOff n = sceIoLseek(fd, 0, SCE_SEEK_END);
     sceIoLseek(fd, 0, SCE_SEEK_SET);
@@ -82,6 +88,7 @@ unsigned char *read_whole(const std::string &path, size_t &size) {
     return buf;
 #else
     FILE *f = std::fopen(path.c_str(), "rb");
+    if (open_us) *open_us = now_us() - t0;
     if (!f) return nullptr;
     std::fseek(f, 0, SEEK_END);
     long n = std::ftell(f);
@@ -177,13 +184,36 @@ std::string Assets::texture_path(const std::string &name) {
     std::string rel = manifest_["textures"][name].str();
     if (rel.empty()) {
         // pictures added by hand, without a manifest entry (e.g. the intro room)
-        std::string extra = "gfx/extra/" + name + ".png";
-        if (FILE *f = std::fopen(data_path(extra).c_str(), "rb")) {
-            std::fclose(f);
-            rel = extra;
+        // the folder is read once: probing the card for every unknown name
+        // stopped the menu while the loaders were reading
+        if (!extra_listed_) {
+            extra_listed_ = true;
+            list_extra();
         }
+        if (extra_.count(name + ".png")) rel = "gfx/extra/" + name + ".png";
     }
     return rel.empty() ? std::string() : data_path(rel);
+}
+
+void Assets::list_extra() {
+    const std::string dir = data_path("gfx/extra");
+#ifdef __vita__
+    SceUID d = sceIoDopen(dir.c_str());
+    if (d < 0) return;
+    SceIoDirent e;
+    std::memset(&e, 0, sizeof e);
+    while (sceIoDread(d, &e) > 0) {
+        if (!SCE_S_ISDIR(e.d_stat.st_mode)) extra_.insert(e.d_name);
+        std::memset(&e, 0, sizeof e);
+    }
+    sceIoDclose(d);
+#else
+    if (DIR *d = opendir(dir.c_str())) {
+        while (dirent *e = readdir(d)) extra_.insert(e->d_name);
+        closedir(d);
+    }
+#endif
+    log_printf("gfx/extra: %u pictures", static_cast<unsigned>(extra_.size()));
 }
 
 void Assets::store(const std::string &name, vita2d_texture *tex, int frames) {
@@ -440,12 +470,13 @@ void Assets::worker() {
         std::memset(&img, 0, sizeof img);
         img.version = PNG_IMAGE_VERSION;
         // one read of the whole file, then decoding from memory (timed apart)
-        unsigned long long t0 = now_us();
         size_t file_size = 0;
+        unsigned long long open_us = 0;
         io_lock_.lock();  // one reader at a time: the card does not jump between files
-        unsigned char *file = read_whole(j.path, file_size);
-        io_lock_.unlock();
+        unsigned long long t0 = now_us();  // after the wait for the other loader
+        unsigned char *file = read_whole(j.path, file_size, &open_us);
         unsigned long long t1 = now_us(), wait_us = 0;
+        io_lock_.unlock();
         if (file && png_image_begin_read_from_memory(&img, file, file_size)) {
             img.format = PNG_FORMAT_RGBA;
             j.w = img.width;
@@ -506,6 +537,7 @@ void Assets::worker() {
         }
         lock_.lock();
         st_read_us_ += t1 - t0;
+        st_open_us_ += open_us;
         st_decode_us_ += t2 - t1 - wait_us;
         st_file_bytes_ += file_size;
         st_pixel_bytes_ += j.bytes;
@@ -545,6 +577,21 @@ const Texture *Assets::texture_now(const std::string &raw) {
         return &it->second;
     }
     if (failed_.count(name)) return nullptr;
+    if (pending_.count(name)) {
+        // wanted on the screen now: ahead of pictures that are only preloaded
+        lock_.lock();
+        for (auto q = todo_.begin(); q != todo_.end(); ++q) {
+            if (q->name != name) continue;
+            if (q != todo_.begin()) {
+                Job j = std::move(*q);
+                todo_.erase(q);
+                todo_.push_front(std::move(j));
+            }
+            break;
+        }
+        lock_.unlock();
+        return nullptr;
+    }
     request(name);
     // no loader thread or not in the manifest: the normal (waiting) way
     if (!pending_.count(name)) return find_texture(raw);
@@ -644,15 +691,15 @@ bool Assets::waiting_for(const std::string &raw) const { return pending_.count(r
 
 void Assets::log_load_stats(const char *what) {
     lock_.lock();
-    unsigned long long rd = st_read_us_, dec = st_decode_us_, fb = st_file_bytes_, pb = st_pixel_bytes_;
+    unsigned long long rd = st_read_us_, op = st_open_us_, dec = st_decode_us_, fb = st_file_bytes_, pb = st_pixel_bytes_;
     int n = st_pictures_;
-    st_read_us_ = st_decode_us_ = st_file_bytes_ = st_pixel_bytes_ = 0;
+    st_read_us_ = st_open_us_ = st_decode_us_ = st_file_bytes_ = st_pixel_bytes_ = 0;
     st_pictures_ = 0;
     lock_.unlock();
     size_t mem = free_memory();
-    log_printf("load %s: %d pictures, files %.1f MB, pixels %.1f MB; read %.2f s, decode %.2f s (both loaders added), "
-               "textures %.2f s; %d prefetched dropped; free memory %d MB",
-               what, n, fb / 1048576.0, pb / 1048576.0, rd / 1e6, dec / 1e6, st_upload_us_ / 1e6, st_dropped_,
+    log_printf("load %s: %d pictures, files %.1f MB, pixels %.1f MB; read %.2f s (of it opening %.2f s), decode %.2f s "
+               "(both loaders added), textures %.2f s; %d prefetched dropped; free memory %d MB",
+               what, n, fb / 1048576.0, pb / 1048576.0, rd / 1e6, op / 1e6, dec / 1e6, st_upload_us_ / 1e6, st_dropped_,
                mem == static_cast<size_t>(-1) ? -1 : static_cast<int>(mem >> 20));
     st_upload_us_ = 0;
     st_dropped_ = 0;

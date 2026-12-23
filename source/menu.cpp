@@ -198,6 +198,12 @@ void OriginalMenu::set_sprite(const std::string &path, const std::string &sprite
 void OriginalMenu::setup_nodes() {
     if (!root_) return;
     hide_pc_hints(*root_);
+    // The phone's two cards have a white picture without a sprite; the front
+    // one covers the card behind it and its name (both names sit at the same
+    // place), as in the original.
+    for (const std::string &c : {CARD, BEHIND})
+        if (UiNode *x = n(c, false))
+            if (x->has_image && x->sprite.empty()) x->explicit_color = true;
     for (const char *p : {"Social", "Select_Options/TextStart", "Select_Options/Select_Option/BtnDummy_StartTinder",
                           "Select_Options/Select_Option/BtnDummy_StartMap"})
         show(S + "/" + p, false);
