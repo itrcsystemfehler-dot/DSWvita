@@ -13,6 +13,7 @@
 #include <vita2d.h>
 
 #include "json.hpp"
+#include "pack.hpp"
 
 struct Texture {
     vita2d_texture *tex = nullptr;
@@ -90,6 +91,11 @@ private:
     std::map<std::string, bool> failed_;
 
     std::string texture_path(const std::string &name);
+    // The picture packs (packs/index.dswi). A packed picture never touches its
+    // PNG; that one is only read when the pack cannot be read.
+    Packs packs_;
+    bool soft_bc_ = false;  // packs/software.txt: DXT pictures become RGBA on the CPU
+    std::string fallback_path(const std::string &name) const;
     std::set<std::string> extra_;  // files in gfx/extra
     bool extra_listed_ = false;
     void list_extra();
@@ -100,6 +106,8 @@ private:
         std::string name, path;
         int fx = 0;               // fx::kind: the worker makes a prismatic picture of it
         std::string mask;         // its second picture
+        const PackEntry *pack = nullptr, *mask_pack = nullptr;  // where they are packed
+        unsigned codec = 0;       // PackEntry::Bc1 / Bc3: rgba holds swizzled blocks, 0: RGBA
         float col[3] = {1, 1, 1};
         unsigned char *rgba = nullptr;  // decoded on the worker thread (malloc, freed after the upload)
         size_t bytes = 0;
@@ -128,7 +136,7 @@ private:
     // load statistics: the workers add under lock_, the main thread reads
     unsigned long long st_read_us_ = 0, st_open_us_ = 0, st_decode_us_ = 0, st_upload_us_ = 0;
     unsigned long long st_file_bytes_ = 0, st_pixel_bytes_ = 0;
-    int st_pictures_ = 0, st_dropped_ = 0;
+    int st_pictures_ = 0, st_dropped_ = 0, st_pack_bad_ = 0;
     // two decoders: PNG reading is slow, and the card and the CPU work
     // better side by side (host: std::thread, Vita: kernel threads)
     static constexpr int kWorkers = 2;
@@ -138,6 +146,11 @@ private:
     bool stop_ = false;
     void start_worker();
     static vita2d_texture *upload(const Job &j);
+    static vita2d_texture *upload_blocks(const Job &j);
+    unsigned char *read_packed(const PackEntry &e, unsigned long long *read_us = nullptr);
+    unsigned char *load_rgba(const PackEntry *e, const std::string &path, unsigned &w, unsigned &h);
+    void apply_fx(Job &j);
+    bool load_packed(Job &j, unsigned long long *read_us = nullptr);
 
 public:
     void run_worker() { worker(); }
