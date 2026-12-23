@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include <psp2/kernel/processmgr.h>
 #include <vita2d.h>
 
 #include "audio.hpp"
@@ -229,10 +230,24 @@ std::string RailGame::music_path(const std::string &keyword) {
     return path.empty() ? assets_.sound_path(key) : path;
 }
 
+// Tracks that are not in the data (the DLC's, for instance) are left out.
+void RailGame::play_random_music(const std::string &prefix, int count) {
+    std::vector<std::string> paths;
+    for (int i = 0; i < count; i++) {
+        std::string m = music_path(prefix + std::to_string(i));
+        if (!m.empty()) paths.push_back(m);
+    }
+    if (paths.empty()) return;
+    audio::play_music(paths[static_cast<size_t>(rnd() * paths.size()) % paths.size()]);
+}
+
 // ------------------------------------------------------------------- setup
 
 void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const Options &opts) {
     st_ = stage;
+    // the time until a stage is chosen differs from launch to launch
+    rng_ ^= static_cast<unsigned>(sceKernelGetProcessTimeWide());
+    if (rng_ == 0) rng_ = 0x2545F491u;  // xorshift never leaves 0
     free_cyan();  // another bike, other pictures
     opts_ = opts;
     opts_.bike = std::min(bikes::kCount - 1, std::max(0, opts_.bike));
@@ -362,9 +377,7 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const 
         audio::play_music(music_path("MenuSound"));
         return;
     }
-    std::string track = "GameSound" + std::to_string(static_cast<int>(rnd() * 2));
-    std::string m = music_path(track);
-    audio::play_music(m.empty() ? music_path("GameSound0") : m);
+    play_random_music("GameSound", 5);  // OnStartGirlStage
     enter(Intro);
     log_printf("rail stage %d started, difficulty %s, %u enemies", st_->index, diff_.name.c_str(),
                static_cast<unsigned>(enemies_.size()));
@@ -544,6 +557,8 @@ void RailGame::enter(Phase p) {
         case BossDead:
             bullets_to_coins();
             volleys_.clear();
+            warn_music_.clear();  // the boss fell before the warning ended
+            if (boss_enemy_ >= 0) play_random_music("EndBoss", data_.end_boss_tracks);  // RandomEndBossSound
             break;
         case Results:
             finish_results();

@@ -318,6 +318,7 @@ private:
     int sound(const std::string &keyword);
     void play(const std::string &keyword, float volume = 1.0f);
     std::string music_path(const std::string &keyword);
+    void play_random_music(const std::string &prefix, int count);  // one of prefix0..count-1
     const Texture *tex(const std::string &name);
     void preload();
     std::vector<std::string> stage_pictures(const StageDef *st) const;
