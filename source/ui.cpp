@@ -383,7 +383,10 @@ const Texture *Ui::tex(const std::string &name) {
     // intro: their texture is FUNDO_LENS_FLARE_N
     if (name.size() == 5 && name.compare(0, 4, "Lens") == 0 && name[4] >= '1' && name[4] <= '3')
         return assets_.find_texture(std::string("FUNDO_LENS_FLARE_") + name[4]);
-    return async_ ? assets_.texture_now(name) : assets_.find_texture(name);
+    if (!async_) return assets_.find_texture(name);
+    const Texture *t = assets_.texture_now(name);
+    if (!t && assets_.waiting_for(name)) missing_++;
+    return t;
 }
 
 Ui::Xf Ui::child_xf(const Xf &p, UiNode *pn, UiNode *n) {

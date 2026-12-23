@@ -139,6 +139,29 @@ OriginalMenu::OriginalMenu(Assets &assets, Ui &ui, const GameData &data, MenuPro
     log_printf("original menu: %u girls", static_cast<unsigned>(girls_.size()));
 }
 
+int OriginalMenu::girl_in_focus() const {
+    bool page = screen_ == Info || screen_ == OneHand || screen_ == Bike || screen_ == Special || screen_ == GameMode ||
+                screen_ == Launch;
+    if (!page || girls_.empty() || girl_ < 0 || girl_ >= static_cast<int>(girls_.size())) return -1;
+    return girls_[girl_].stage;
+}
+
+void OriginalMenu::preload_pages() {
+    // the start view and the girl selection (world map, phone, info, bike and
+    // special pages); the gallery is left out (every girl, rarely opened)
+    int n = 0;
+    for (const std::string &p : {S, L}) n += ui_.preload(this->n(p, false), false);
+    for (int i = 0; i < bikes::kCount; i++) {
+        const bikes::Bike &bk = bikes::get(i);
+        for (const auto *list : {&bk.idle, &bk.menu})
+            for (const char *f : *list) assets_.request(f);
+        assets_.request(bk.shot);
+    }
+    for (int i = 0; i < bikes::kSpecials; i++) assets_.request(bikes::special(i).preview);
+    for (const char *f : {"money_selected", "CORN_1", "CORN_2"}) assets_.request(f);
+    log_printf("menu: %d page pictures requested", n);
+}
+
 UiNode *OriginalMenu::n(const std::string &path, bool required) {
     auto it = nodes_.find(path);
     if (it != nodes_.end()) return it->second;
@@ -197,6 +220,7 @@ void OriginalMenu::setup_nodes() {
 
 void OriginalMenu::enter_main() {
     reset_launch();
+    preload_pages();
     go(Main);
 }
 
@@ -216,6 +240,7 @@ void OriginalMenu::reset_launch() {
 
 void OriginalMenu::enter_girls(int stage_index) {
     reset_launch();
+    preload_pages();  // the stage freed the menu's pictures
     if (from_gallery_) {
         from_gallery_ = false;
         go(GalleryGrid);
@@ -625,6 +650,9 @@ void OriginalMenu::fill_girl() {
     const Girl &g = girls_[girl_];
     fill_card(CARD, girl_);
     fill_card(BEHIND, (girl_ + 1) % static_cast<int>(girls_.size()));
+    // the cards one or two swipes away are loaded before they are shown
+    const int count = static_cast<int>(girls_.size());
+    for (int d : {1, -1, 2, -2}) assets_.request(card_picture(girls_[((girl_ + d) % count + count) % count]));
     if (UiNode *c = n(CARD)) {
         c->off_x = c->off_y = 0;
         c->extra_rot = 0;

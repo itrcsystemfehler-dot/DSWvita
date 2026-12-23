@@ -370,23 +370,23 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const 
                static_cast<unsigned>(enemies_.size()));
 }
 
-// Decodes every image the stage can show before it starts. Loading a PNG
-// from the memory card takes a noticeable part of a second, so images that
-// were first loaded when an enemy or power-up appeared made the game stutter.
-void RailGame::preload() {
-    std::set<std::string> names;
+// Every picture of the stage itself (the girl, her clothes, the enemies and
+// their animations, the power-ups), the girl first: she takes longest.
+std::vector<std::string> RailGame::stage_pictures(const StageDef *st) const {
+    std::vector<std::string> out;
+    std::set<std::string> seen;
     auto add = [&](const std::string &s) {
-        if (!s.empty()) names.insert(s);
+        if (!s.empty() && seen.insert(s).second) out.push_back(s);
     };
     std::set<std::string> clips(std::begin(kSpikeAI), std::end(kSpikeAI));
-    for (const DrawItem &d : st_->girl_draw) add(d.sprite);
-    for (const GroupDef &g : st_->groups) {
+    for (const DrawItem &d : st->girl_draw) add(d.sprite);
+    for (const GroupDef &g : st->groups) {
         add(g.sprite);
         add(g.flash_sprite);
     }
-    for (const RailEnemyDef &d : st_->enemies) {
-        if (d.tmpl < 0 || d.tmpl >= static_cast<int>(st_->templates.size())) continue;
-        const EnemyTemplate &t = st_->templates[d.tmpl];
+    for (const RailEnemyDef &d : st->enemies) {
+        if (d.tmpl < 0 || d.tmpl >= static_cast<int>(st->templates.size())) continue;
+        const EnemyTemplate &t = st->templates[d.tmpl];
         for (const UnitDef &u : t.units) add(u.sprite);
         clips.insert(t.chain.begin(), t.chain.end());
     }
@@ -394,7 +394,29 @@ void RailGame::preload() {
         if (const Clip *c = data_.clip(name))
             for (const auto &kv : c->tracks)
                 for (const auto &k : kv.second.sprites) add(k.second);
-    for (const PowerUpDef &p : st_->powerups) add(p.sprite);
+    for (const PowerUpDef &p : st->powerups) add(p.sprite);
+    return out;
+}
+
+// A girl was chosen in the menu: her stage loads while the bike and the
+// special are picked. Pictures that do not fit next to the menu are left out
+// (Assets::prefetch) and come with the loading screen as before.
+void RailGame::prefetch(const StageDef *st) {
+    if (!st) return;
+    std::vector<std::string> names = stage_pictures(st);
+    for (const std::string &s : names) assets_.prefetch(s);
+    log_printf("stage %d: %u pictures prefetched in the menu", st->index, static_cast<unsigned>(names.size()));
+}
+
+// Decodes every image the stage can show before it starts. Loading a PNG
+// from the memory card takes a noticeable part of a second, so images that
+// were first loaded when an enemy or power-up appeared made the game stutter.
+void RailGame::preload() {
+    std::vector<std::string> names = stage_pictures(st_);
+    std::set<std::string> seen(names.begin(), names.end());
+    auto add = [&](const std::string &s) {
+        if (!s.empty() && seen.insert(s).second) names.push_back(s);
+    };
     add("SHOOT_3_66e724");  // the bomb's ring
     add("SHOOT_PERSEGUIDOR_PLAYER");  // the tails of its drops
     for (const char *s : {"ASSISTANT_1", "ASSISTANT_2", "ASSISTANT_3", "ASSISTANT_4", "MISSILE_SHOT_31e93d", "SHOOT_9"})
@@ -652,6 +674,7 @@ RailGame::Result RailGame::update(float dt, const Input &in) {
         if (assets_.busy()) return Running;
         loading_ = false;
         log_printf("stage %d: pictures loaded in %.1f s", st_->index, loading_t_);
+        assets_.log_load_stats("stage");
         phase_time_ = 0;
     }
     if (paused_) {

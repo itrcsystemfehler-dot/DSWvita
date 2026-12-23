@@ -160,6 +160,20 @@ private:
     LanguageScreen *lang_ = nullptr;  // first screen (stages/start.json)
     void load_original_menu();
     void update_original_menu(float dt);
+    // The menu is drawn into a picture first. A frame in which pictures were
+    // still loading is not shown: the last complete one stays on the screen
+    // and the new one is blended in once everything is there.
+    vita2d_texture *hold_[3] = {nullptr, nullptr, nullptr};
+    bool hold_failed_ = false;
+    int hold_good_ = -1;     // last complete frame
+    int hold_from_ = -1;     // the frame faded out (-1: from black)
+    float hold_fade_ = 1;    // 0..1
+    float hold_wait_ = 0;    // seconds without a complete frame
+    float hold_clock_ = -1;  // time_ at the last menu frame
+    bool menu_stats_ = false;  // the menu's load line is in the log
+    void draw_menu();
+    void reset_menu_hold(bool free_pictures);
+    int prefetched_ = -1;  // stage whose pictures load in the menu
     int rail_list_index(int stage_index) const;
 
     Screen screen_ = Screen::Title;
@@ -268,6 +282,8 @@ void App::run() {
                 lang_ = nullptr;
             }
         }
+        // after the language screen's pictures: those are needed first
+        if (menu_) menu_->preload_pages();
         audio::play_music(menu_music());
     } else {
         log_printf("data error: %s", error_.c_str());
@@ -299,6 +315,7 @@ void App::run() {
 
     audio::shutdown();
     draw::shutdown();
+    reset_menu_hold(true);
     delete lang_;
     delete menu_;
     delete ui_;
@@ -429,7 +446,7 @@ void App::update(float dt) {
 
 void App::draw() {
     if (menu_ && (screen_ == Screen::Title || screen_ == Screen::Stages)) {
-        menu_->draw();
+        draw_menu();
         return;
     }
     switch (screen_) {
@@ -606,6 +623,7 @@ void App::update_playing(float dt) {
         }
         playing_rail_ = false;
         assets_.unload_level_textures();
+        reset_menu_hold(false);  // the menu comes back from black, complete
         audio::play_music(menu_music());
         screen_ = return_screen_;
         if (menu_ && screen_ == Screen::Stages && stage_) menu_->enter_girls(stage_->index);
@@ -803,8 +821,114 @@ void App::load_original_menu() {
     menu_ = new OriginalMenu(assets_, *ui_, gdata_, p);
 }
 
+void App::reset_menu_hold(bool free_pictures) {
+    hold_good_ = hold_from_ = -1;
+    hold_fade_ = 1;
+    hold_wait_ = 0;
+    menu_stats_ = false;
+    if (!free_pictures || !(hold_[0] || hold_[1] || hold_[2])) return;
+    vita2d_wait_rendering_done();
+    for (vita2d_texture *&t : hold_) {
+        if (t) vita2d_free_texture(t);
+        t = nullptr;
+    }
+}
+
+void App::draw_menu() {
+    float dt = hold_clock_ < 0 ? 0 : std::min(0.1f, time_ - hold_clock_);
+    hold_clock_ = time_;
+    if (!hold_failed_ && !hold_[0]) {
+        for (vita2d_texture *&t : hold_) {
+            t = vita2d_create_empty_texture_rendertarget(SCREEN_W, SCREEN_H, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+            if (!t) hold_failed_ = true;
+        }
+        if (hold_failed_) {
+            log_printf("menu: no memory for the frame pictures, drawn directly");
+            reset_menu_hold(true);
+        }
+    }
+    if (hold_failed_) {
+        menu_->draw();
+        return;
+    }
+    int cur = 0;
+    while (cur == hold_good_ || cur == hold_from_) cur++;
+    // the frame into a picture (not vita2d_start_drawing: that would empty
+    // the vertex pool in mid-frame)
+    ui_->reset_missing();
+    vita2d_end_drawing();
+    vita2d_start_drawing_advanced(hold_[cur], 0);
+    draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(0, 0, 0, 255));
+    menu_->draw();
+    // blending left holes in the alpha channel: fill it (adds black, alpha 1)
+    vita2d_set_blend_mode_add(1);
+    draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(0, 0, 0, 255));
+    vita2d_set_blend_mode_add(0);
+    vita2d_end_drawing();
+    vita2d_start_drawing_advanced(nullptr, 0);
+
+    // A frame with missing pictures is shown only when the wait gets long
+    // (a picture that never comes must not freeze the menu).
+    const bool complete = ui_->missing() == 0;
+    const float limit = hold_good_ < 0 ? 8.0f : 2.0f;
+    if (complete || hold_wait_ >= limit) {
+        if (hold_good_ < 0) {
+            hold_from_ = -1;  // first frame: in from black
+            hold_fade_ = 0;
+            if (complete && !menu_stats_) {
+                assets_.log_load_stats("menu pages");
+                menu_stats_ = true;
+            }
+        } else if (hold_wait_ >= 0.1f) {
+            hold_from_ = hold_good_;  // after a visible stop: blend over
+            hold_fade_ = 0;
+        }
+        hold_good_ = cur;
+        hold_wait_ = 0;
+    } else {
+        hold_wait_ += dt;
+    }
+    if (hold_fade_ < 1) hold_fade_ = std::min(1.0f, hold_fade_ + dt / 0.25f);
+    if (hold_fade_ >= 1) hold_from_ = -1;
+
+    draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(0, 0, 0, 255));
+    if (hold_good_ < 0) {
+        // nothing complete yet: black, after a moment three quiet dots
+        if (hold_wait_ > 0.6f)
+            for (int i = 0; i < 3; i++) {
+                float a = 0.35f + 0.35f * std::sin(time_ * 5.0f - i * 0.8f);
+                draw::rect(SCREEN_W - 70 + i * 16, SCREEN_H - 30, 8, 8, RGBA8(255, 255, 255, static_cast<int>(a * 255)));
+            }
+        return;
+    }
+    auto blit = [](vita2d_texture *t, float alpha) {
+        vita2d_draw_texture_tint(t, 0, 0, RGBA8(255, 255, 255, static_cast<int>(alpha * 255 + 0.5f)));
+    };
+    if (hold_from_ >= 0) {
+        blit(hold_[hold_from_], 1);
+        blit(hold_[hold_good_], hold_fade_);
+    } else {
+        blit(hold_[hold_good_], hold_fade_);
+    }
+}
+
 void App::update_original_menu(float dt) {
     OriginalMenu::Action a = menu_->update(dt, in_);
+    // a girl's info, bike or special page is open: her stage loads already
+    int want = a == OriginalMenu::None ? menu_->girl_in_focus() : prefetched_;
+    if (want != prefetched_) {
+        if (prefetched_ >= 0) assets_.drop_prefetch();
+        prefetched_ = -1;
+        if (StageDef *st = want >= 0 ? rail_stage(rail_list_index(want)) : nullptr) {
+            rail_game_->prefetch(st);
+            prefetched_ = want;
+        }
+    }
+    if (a == OriginalMenu::Play || a == OriginalMenu::Gallery) {
+        if (a == OriginalMenu::Gallery || prefetched_ != menu_->chosen_stage()) assets_.drop_prefetch();
+        assets_.log_load_stats("menu");
+        reset_menu_hold(true);  // its pictures are not needed in the stage
+    }
     switch (a) {
         case OriginalMenu::None: break;
         case OriginalMenu::Quit: quit_ = true; break;
@@ -814,6 +938,7 @@ void App::update_original_menu(float dt) {
             StageDef *st = rail_stage(k);
             if (!st) break;
             assets_.unload_level_textures();
+            prefetched_ = -1;
             rail_game_->start(st, save_.difficulty, true);
             playing_rail_ = true;
             return_screen_ = Screen::Stages;  // the menu shows the gallery again
@@ -825,7 +950,9 @@ void App::update_original_menu(float dt) {
             StageDef *st = rail_stage(k);
             if (!st) break;
             stage_choice_ = k;
-            assets_.unload_level_textures();
+            assets_.unload_level_textures();  // the menu's pictures, not the prefetched ones
+            assets_.end_prefetch();
+            prefetched_ = -1;
             RailGame::Options o;
             o.bike = menu_->chosen_bike();
             o.special = menu_->chosen_special();

@@ -8,6 +8,8 @@
 #include <png.h>
 #ifdef __vita__
 #include <psp2/kernel/cpu.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #endif
 
@@ -23,6 +25,50 @@ namespace {
 std::string lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
+}
+
+unsigned long long now_us() {
+#ifdef __vita__
+    return sceKernelGetProcessTimeWide();
+#else
+    return static_cast<unsigned long long>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+}
+
+// Free memory for textures (vita2d takes CDRAM first, then normal RAM).
+size_t free_memory() {
+#ifdef __vita__
+    SceKernelFreeMemorySizeInfo info;
+    std::memset(&info, 0, sizeof info);
+    info.size = sizeof info;
+    if (sceKernelGetFreeMemorySize(&info) < 0) return static_cast<size_t>(-1);
+    return static_cast<size_t>(info.size_user) + static_cast<size_t>(info.size_cdram);
+#else
+    const char *mb = std::getenv("FREE_MB");  // host tests
+    return mb ? static_cast<size_t>(std::atoi(mb)) << 20 : static_cast<size_t>(-1);
+#endif
+}
+
+// A prefetched picture is only loaded when this much memory stays free
+// afterwards (menu pages, render targets, the rest of the stage).
+constexpr size_t kPrefetchReserve = 32u * 1024 * 1024;
+
+// The whole file in one read (malloc), nullptr when it cannot be read.
+unsigned char *read_whole(const std::string &path, size_t &size) {
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return nullptr;
+    std::fseek(f, 0, SEEK_END);
+    long n = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    unsigned char *buf = n > 0 ? static_cast<unsigned char *>(std::malloc(static_cast<size_t>(n))) : nullptr;
+    if (buf && std::fread(buf, 1, static_cast<size_t>(n), f) != static_cast<size_t>(n)) {
+        std::free(buf);
+        buf = nullptr;
+    }
+    std::fclose(f);
+    size = buf ? static_cast<size_t>(n) : 0;
+    return buf;
 }
 
 const TrimRow *find_trim(const std::string &name) {
@@ -150,6 +196,8 @@ const Texture *Assets::texture(const std::string &name) {
     }
     if (pending_.count(name)) {
         // asked for in the background: wait for it instead of loading it twice
+        discard_.erase(name);
+        pinned_.erase(name);  // needed now: never dropped
         while (pending_.count(name)) {
             nap();
             poll();
@@ -177,22 +225,42 @@ std::string Assets::resolve(const std::string &raw) const {
     return low == lower_names_.end() ? raw : low->second;
 }
 
-void Assets::request(const std::string &raw, bool keep) {
+void Assets::request(const std::string &raw, bool keep) { request_impl(raw, keep, false); }
+
+void Assets::prefetch(const std::string &raw) { request_impl(raw, false, true); }
+
+void Assets::request_impl(const std::string &raw, bool keep, bool pin) {
     if (raw.empty()) return;
     const std::string name = resolve(raw);
     if (keep) persistent_[name] = true;
+    if (pin) {
+        if (failed_.count(name)) return;
+        pinned_.insert(name);
+    } else if (pending_.count(name)) {
+        pinned_.erase(name);  // wanted for sure now
+    }
+    discard_.erase(name);  // wanted again
     if (cache_.count(name) || failed_.count(name) || pending_.count(name)) return;
     std::string plain;
     const int kind = fx::kind(name, &plain);
     std::string path = texture_path(kind ? resolve(plain) : name);
-    if (path.empty()) return;  // texture() logs it when it is really used
+    if (path.empty()) {  // texture() logs it when it is really used
+        pinned_.erase(name);
+        return;
+    }
     Job j;
     if (kind == 1) {
         const fx::Card *card = fx::card(plain);
-        if (!card) return;
+        if (!card) {
+            pinned_.erase(name);
+            return;
+        }
         if (card->mask) {
             j.mask = texture_path(card->mask);
-            if (j.mask.empty()) return;
+            if (j.mask.empty()) {
+                pinned_.erase(name);
+                return;
+            }
         }
         j.col[0] = card->r;
         j.col[1] = card->g;
@@ -200,7 +268,10 @@ void Assets::request(const std::string &raw, bool keep) {
     }
     j.fx = kind;
     start_worker();
-    if (!started_) return;  // no loader thread: texture() loads it when needed
+    if (!started_) {  // no loader thread: texture() loads it when needed
+        pinned_.erase(name);
+        return;
+    }
     pending_.insert(name);
     requested_total_++;
     lock_.lock();
@@ -219,8 +290,21 @@ void Assets::poll() {
     for (Job &j : got) {
         pending_.erase(j.name);
         requested_done_++;
+        if (discard_.erase(j.name)) {  // given up while it was decoded
+            std::free(j.rgba);
+            continue;
+        }
+        if (j.rgba && pinned_.count(j.name) && free_memory() < j.bytes + kPrefetchReserve) {
+            // not enough room next to the menu: the stage loads it later
+            pinned_.erase(j.name);
+            st_dropped_++;
+            std::free(j.rgba);
+            continue;
+        }
         // a picture libpng's simple reader cannot read: the normal loader
+        unsigned long long t0 = now_us();
         store(j.name, j.rgba ? upload(j) : vita2d_load_PNG_file(j.path.c_str()), j.rgba ? fx::frames(j.fx) : 1);
+        st_upload_us_ += now_us() - t0;
         std::free(j.rgba);
     }
     if (pending_.empty()) requested_total_ = requested_done_ = 0;
@@ -319,12 +403,18 @@ void Assets::worker() {
         png_image img;
         std::memset(&img, 0, sizeof img);
         img.version = PNG_IMAGE_VERSION;
-        if (png_image_begin_read_from_file(&img, j.path.c_str())) {
+        // one read of the whole file, then decoding from memory (timed apart)
+        unsigned long long t0 = now_us();
+        size_t file_size = 0;
+        unsigned char *file = read_whole(j.path, file_size);
+        unsigned long long t1 = now_us(), wait_us = 0;
+        if (file && png_image_begin_read_from_memory(&img, file, file_size)) {
             img.format = PNG_FORMAT_RGBA;
             j.w = img.width;
             j.h = img.height;
             size_t bytes = static_cast<size_t>(PNG_IMAGE_SIZE(img));
             // wait for room (the main thread takes the finished ones)
+            unsigned long long w0 = now_us();
             for (;;) {
                 lock_.lock();
                 size_t used = done_bytes_ + inflight_bytes_;
@@ -335,6 +425,7 @@ void Assets::worker() {
                 if (room || quit) break;
                 nap();
             }
+            wait_us = now_us() - w0;
             j.bytes = bytes;
             // out of memory: the main thread loads it the normal way
             j.rgba = static_cast<unsigned char *>(std::malloc(j.bytes));
@@ -344,6 +435,8 @@ void Assets::worker() {
             }
         }
         png_image_free(&img);
+        std::free(file);
+        unsigned long long t2 = now_us();
         const size_t counted = j.bytes;
         if (j.rgba && j.fx) {
             unsigned w = 0, h = 0, mw = 0, mh = 0;
@@ -366,6 +459,11 @@ void Assets::worker() {
             }
         }
         lock_.lock();
+        st_read_us_ += t1 - t0;
+        st_decode_us_ += t2 - t1 - wait_us;
+        st_file_bytes_ += file_size;
+        st_pixel_bytes_ += j.bytes;
+        st_pictures_++;
         inflight_bytes_ -= counted;
         if (!j.rgba) j.bytes = 0;
         done_bytes_ += j.bytes;
@@ -431,12 +529,28 @@ void Assets::mark_persistent(const std::string &name) {
 }
 
 void Assets::unload_level_textures() {
+    poll();
+    auto wanted = [this](const std::string &n) { return persistent_.count(n) || pinned_.count(n); };
+    // pictures still waiting for a loader are dropped, those being decoded
+    // right now are thrown away when they arrive (no waiting here)
+    lock_.lock();
+    for (auto it = todo_.begin(); it != todo_.end();) {
+        if (wanted(it->name)) {
+            ++it;
+            continue;
+        }
+        pending_.erase(it->name);
+        requested_total_ = std::max(0, requested_total_ - 1);
+        it = todo_.erase(it);
+    }
+    lock_.unlock();
+    for (const std::string &n : pending_)
+        if (!wanted(n)) discard_.insert(n);
     // The GPU may still be reading textures used in the frame that was just
     // submitted, so wait for it before freeing anything.
-    while (busy()) nap();
     vita2d_wait_rendering_done();
     for (auto it = cache_.begin(); it != cache_.end();) {
-        if (persistent_.count(it->first)) {
+        if (wanted(it->first)) {
             ++it;
             continue;
         }
@@ -445,4 +559,55 @@ void Assets::unload_level_textures() {
     }
     failed_.clear();
     resolved_.clear();  // it points into cache_
+}
+
+void Assets::drop_prefetch() {
+    if (pinned_.empty()) return;
+    poll();
+    lock_.lock();
+    for (auto it = todo_.begin(); it != todo_.end();) {
+        if (!pinned_.count(it->name)) {
+            ++it;
+            continue;
+        }
+        pending_.erase(it->name);
+        requested_total_ = std::max(0, requested_total_ - 1);
+        it = todo_.erase(it);
+    }
+    lock_.unlock();
+    bool waited = false;
+    for (const std::string &n : pinned_) {
+        if (pending_.count(n)) {
+            discard_.insert(n);
+            continue;
+        }
+        auto it = cache_.find(n);
+        if (it == cache_.end() || persistent_.count(n)) continue;
+        if (!waited) vita2d_wait_rendering_done();
+        waited = true;
+        vita2d_free_texture(it->second.tex);
+        cache_.erase(it);
+    }
+    pinned_.clear();
+    resolved_.clear();
+}
+
+void Assets::end_prefetch() { pinned_.clear(); }
+
+bool Assets::waiting_for(const std::string &raw) const { return pending_.count(resolve(raw)) != 0; }
+
+void Assets::log_load_stats(const char *what) {
+    lock_.lock();
+    unsigned long long rd = st_read_us_, dec = st_decode_us_, fb = st_file_bytes_, pb = st_pixel_bytes_;
+    int n = st_pictures_;
+    st_read_us_ = st_decode_us_ = st_file_bytes_ = st_pixel_bytes_ = 0;
+    st_pictures_ = 0;
+    lock_.unlock();
+    size_t mem = free_memory();
+    log_printf("load %s: %d pictures, files %.1f MB, pixels %.1f MB; read %.2f s, decode %.2f s (both loaders added), "
+               "textures %.2f s; %d prefetched dropped; free memory %d MB",
+               what, n, fb / 1048576.0, pb / 1048576.0, rd / 1e6, dec / 1e6, st_upload_us_ / 1e6, st_dropped_,
+               mem == static_cast<size_t>(-1) ? -1 : static_cast<int>(mem >> 20));
+    st_upload_us_ = 0;
+    st_dropped_ = 0;
 }

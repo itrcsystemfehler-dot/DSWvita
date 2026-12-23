@@ -39,6 +39,8 @@ public:
 
     // gallery: skip the shooting, start in photo mode without clothes.
     void start(const StageDef *stage, int difficulty, bool gallery = false, const Options &opts = Options());
+    // the stage's own pictures load while the menu is still shown
+    void prefetch(const StageDef *stage);
     Result update(float dt, const Input &in);
     void draw();
 
@@ -318,6 +320,7 @@ private:
     std::string music_path(const std::string &keyword);
     const Texture *tex(const std::string &name);
     void preload();
+    std::vector<std::string> stage_pictures(const StageDef *st) const;
     void sprite(const std::string &name, float sx, float sy, float w, float h, float rot_deg, unsigned color,
                 bool flip = false, bool whole = true);
     // whole: w x h is Unity's rectangle, the cut border included; false: the

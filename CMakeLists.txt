@@ -63,6 +63,7 @@ target_link_libraries(${PROJECT_NAME}
     SceGxm_stub
     ScePgf_stub
     ScePower_stub
+    SceSysmem_stub
     SceSysmodule_stub
     SceTouch_stub
 )
