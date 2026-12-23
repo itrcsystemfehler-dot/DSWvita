@@ -13,15 +13,56 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 
 #include "common.hpp"
+#include "fx.hpp"
+#include "trims.hpp"
 
 namespace {
 std::string lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
+
+const TrimRow *find_trim(const std::string &name) {
+    const TrimRow *end = kTrims + sizeof(kTrims) / sizeof(kTrims[0]);
+    const TrimRow *it =
+        std::lower_bound(kTrims, end, name, [](const TrimRow &r, const std::string &n) { return n.compare(r.name) > 0; });
+    return it != end && name == it->name ? it : nullptr;
+}
+
+// RGBA pixels of a PNG (malloc), nullptr when it cannot be read.
+unsigned char *read_png(const std::string &path, unsigned &w, unsigned &h) {
+    png_image img;
+    std::memset(&img, 0, sizeof img);
+    img.version = PNG_IMAGE_VERSION;
+    unsigned char *rgba = nullptr;
+    if (png_image_begin_read_from_file(&img, path.c_str())) {
+        img.format = PNG_FORMAT_RGBA;
+        w = img.width;
+        h = img.height;
+        rgba = static_cast<unsigned char *>(std::malloc(static_cast<size_t>(PNG_IMAGE_SIZE(img))));
+        if (rgba && !png_image_finish_read(&img, nullptr, rgba, 0, nullptr)) {
+            std::free(rgba);
+            rgba = nullptr;
+        }
+    }
+    png_image_free(&img);
+    return rgba;
+}
 }  // namespace
+
+void Texture::place(float &x, float &y, float &w, float &h, float rad) const {
+    if (!cut) return;
+    // from the middle of the full rectangle to the middle of the picture
+    float ox = (cx + cw / 2 - 0.5f) * w, oy = -(cy + ch / 2 - 0.5f) * h;
+    float c = std::cos(rad), s = std::sin(rad);
+    x += ox * c - oy * s;
+    y += ox * s + oy * c;
+    w *= cw;
+    h *= ch;
+}
 
 unsigned Texture::alpha_at(int x, int y) const {
     if (!tex || x < 0 || y < 0 || x >= w || y >= h) return 0;
@@ -72,7 +113,7 @@ std::string Assets::texture_path(const std::string &name) {
     return rel.empty() ? std::string() : data_path(rel);
 }
 
-void Assets::store(const std::string &name, vita2d_texture *tex) {
+void Assets::store(const std::string &name, vita2d_texture *tex, int frames) {
     if (!tex) {
         log_printf("failed to load texture %s (out of memory or not a PNG?)", name.c_str());
         failed_[name] = true;
@@ -82,7 +123,16 @@ void Assets::store(const std::string &name, vita2d_texture *tex) {
     Texture &t = cache_[name];
     t.tex = tex;
     t.w = static_cast<int>(vita2d_texture_get_width(tex));
-    t.h = static_cast<int>(vita2d_texture_get_height(tex));
+    t.frames = std::max(1, frames);
+    t.h = static_cast<int>(vita2d_texture_get_height(tex)) / t.frames;
+    const TrimRow *trim = find_trim(name);
+    t.cut = trim != nullptr;
+    if (trim) {
+        t.cx = trim->x;
+        t.cy = trim->y;
+        t.cw = trim->w;
+        t.ch = trim->h;
+    }
     t.scale = static_cast<float>(manifest_["scale"][name].num(1.0));
     if (t.scale <= 0.0f) t.scale = 1.0f;
 }
@@ -92,6 +142,12 @@ const Texture *Assets::texture(const std::string &name) {
     auto it = cache_.find(name);
     if (it != cache_.end()) return &it->second;
     if (failed_.count(name)) return nullptr;
+    std::string plain;
+    if (fx::kind(name, &plain)) {
+        // made by the worker; without one the plain picture has to do
+        request(name);
+        if (!pending_.count(name)) return texture(resolve(plain));
+    }
     if (pending_.count(name)) {
         // asked for in the background: wait for it instead of loading it twice
         while (pending_.count(name)) {
@@ -126,14 +182,28 @@ void Assets::request(const std::string &raw, bool keep) {
     const std::string name = resolve(raw);
     if (keep) persistent_[name] = true;
     if (cache_.count(name) || failed_.count(name) || pending_.count(name)) return;
-    std::string path = texture_path(name);
+    std::string plain;
+    const int kind = fx::kind(name, &plain);
+    std::string path = texture_path(kind ? resolve(plain) : name);
     if (path.empty()) return;  // texture() logs it when it is really used
+    Job j;
+    if (kind == 1) {
+        const fx::Card *card = fx::card(plain);
+        if (!card) return;
+        if (card->mask) {
+            j.mask = texture_path(card->mask);
+            if (j.mask.empty()) return;
+        }
+        j.col[0] = card->r;
+        j.col[1] = card->g;
+        j.col[2] = card->b;
+    }
+    j.fx = kind;
     start_worker();
     if (!started_) return;  // no loader thread: texture() loads it when needed
     pending_.insert(name);
     requested_total_++;
     lock_.lock();
-    Job j;
     j.name = name;
     j.path = path;
     todo_.push_back(std::move(j));
@@ -150,7 +220,7 @@ void Assets::poll() {
         pending_.erase(j.name);
         requested_done_++;
         // a picture libpng's simple reader cannot read: the normal loader
-        store(j.name, j.rgba ? upload(j) : vita2d_load_PNG_file(j.path.c_str()));
+        store(j.name, j.rgba ? upload(j) : vita2d_load_PNG_file(j.path.c_str()), j.rgba ? fx::frames(j.fx) : 1);
         std::free(j.rgba);
     }
     if (pending_.empty()) requested_total_ = requested_done_ = 0;
@@ -274,8 +344,29 @@ void Assets::worker() {
             }
         }
         png_image_free(&img);
+        const size_t counted = j.bytes;
+        if (j.rgba && j.fx) {
+            unsigned w = 0, h = 0, mw = 0, mh = 0;
+            unsigned char *made = nullptr;
+            if (j.fx == 1) {
+                unsigned char *mask = j.mask.empty() ? nullptr : read_png(j.mask, mw, mh);
+                if (mask || j.mask.empty()) made = fx::make_card(j.rgba, j.w, j.h, mask, mw, mh, j.col, w, h);
+                std::free(mask);
+            } else {
+                made = fx::make_prism(j.rgba, j.w, j.h, w, h);
+            }
+            if (made) {
+                std::free(j.rgba);
+                j.rgba = made;
+                j.w = w;
+                j.h = h;
+                j.bytes = static_cast<size_t>(w) * h * 4;
+            } else {
+                j.fx = 0;  // the plain picture
+            }
+        }
         lock_.lock();
-        inflight_bytes_ -= j.bytes;
+        inflight_bytes_ -= counted;
         if (!j.rgba) j.bytes = 0;
         done_bytes_ += j.bytes;
         done_.push_back(std::move(j));

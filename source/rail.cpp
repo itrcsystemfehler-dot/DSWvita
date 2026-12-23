@@ -110,7 +110,13 @@ RailGame::RailGame(Assets &assets, const GameData &data) : assets_(assets), data
     }
 }
 
-RailGame::~RailGame() = default;
+RailGame::~RailGame() {
+    free_cyan();
+    if (scene_) {
+        vita2d_wait_rendering_done();
+        vita2d_free_texture(scene_);
+    }
+}
 
 float RailGame::rnd() {
     rng_ ^= rng_ << 13;
@@ -126,18 +132,22 @@ const Texture *RailGame::tex(const std::string &name) {
 }
 
 void RailGame::sprite(const std::string &name, float x, float y, float w, float h, float rot_deg, unsigned color,
-                      bool flip) {
+                      bool flip, bool whole) {
     float r = std::max(w, h) * 0.75f;
     if (x + r < 0 || x - r > SCREEN_W || y + r < 0 || y - r > SCREEN_H) return;
     if (name.empty()) {
         draw::rect(x - w / 2, y - h / 2, w, h, color);
         return;
     }
-    const Texture *t = tex(name);
+    sprite(tex(name), x, y, w, h, rot_deg, color, flip, whole);
+}
+
+void RailGame::sprite(const Texture *t, float x, float y, float w, float h, float rot_deg, unsigned color, bool flip,
+                      bool whole) {
     if (!t || t->w <= 0 || t->h <= 0) return;
-    float scale_x = w / t->w, scale_y = h / t->h;
-    if (flip) scale_x = -scale_x;
-    vita2d_draw_texture_tint_scale_rotate(t->tex, x, y, scale_x, scale_y, -rot_deg * DEG, color);
+    if (flip) w = -w;
+    if (whole) t->place(x, y, w, h, -rot_deg * DEG);
+    vita2d_draw_texture_tint_scale_rotate(t->tex, x, y, w / t->w, h / t->h, -rot_deg * DEG, color);
 }
 
 int RailGame::sound(const std::string &keyword) {
@@ -173,6 +183,7 @@ std::string RailGame::music_path(const std::string &keyword) {
 
 void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const Options &opts) {
     st_ = stage;
+    free_cyan();  // another bike, other pictures
     opts_ = opts;
     opts_.bike = std::min(bikes::kCount - 1, std::max(0, opts_.bike));
     opts_.special = std::min(bikes::kSpecials - 1, std::max(0, opts_.special));
@@ -346,7 +357,7 @@ void RailGame::preload() {
     for (const char *s : {"Explosion2", "sprite_toonGlow_a", "particles", "mira", "star_1_3", "star_2_4", "star_3_4",
                           "star_4_4", "star_5_4"})
         add(s);
-    for (const char *s : {"FRONT", "STAR_BAR", "STAR_BAR_EMPTY"}) add(s);
+    for (const char *s : {"FRONT", "PRISMFX_FRONT", "STAR_BAR", "STAR_BAR_EMPTY"}) add(s);
     // the pictures of the chosen special
     if (money_) add("MONEY_RAIN"), add("MONEY_Flat");
     switch (opts_.money ? bikes::Bomb : opts_.special) {
@@ -416,6 +427,7 @@ void RailGame::enter(Phase p) {
             px_ = 0;
             py_ = trans_root_ ? -2.5f : -4.5f;
             invuln_ = 1.7f;
+            shield_ = false;
             if (trans_root_) {
                 // the intro skipped before the curtain was through: GoTransition
                 // does not touch the curtain, so it would stay where it stopped
@@ -733,6 +745,7 @@ void RailGame::update_player(float dt, const Input &in) {
             px_ = 0;
             py_ = -2.5f;
             invuln_ = 3.6f;
+            shield_ = true;
         }
         return;
     }
@@ -764,15 +777,20 @@ void RailGame::update_player(float dt, const Input &in) {
         float y = py_ + 0.2f;
         switch (opts_.bike) {
             case 1:
-                // spread: five beams in a fan of -100..-80 degrees, one cone
+                // spread: five beams side by side, turned by -80..-100
+                // degrees; the whole group flies straight up and grows by 7
+                // per second around its middle
                 cone_next_ = (cone_next_ + 1) % 64;
                 cones_[cone_next_] = Cone();
                 cones_[cone_next_].beams = 5;
-                for (int k = -2; k <= 2; k++) {
-                    float ang = k * 5 * DEG;
-                    shots_.push_back({px_ + k * 0.2f, y, std::sin(ang) * BULLET_SPEED, std::cos(ang) * BULLET_SPEED, 1, 1,
-                                      0, nullptr, -1});
-                    shots_.back().cone = cone_next_;
+                for (int k = 0; k < bikes::kSpread; k++) {
+                    const bikes::SpreadBeam &b = bikes::spread(k);
+                    shots_.push_back({px_ + b.x, py_ + b.y, b.x * 7, BULLET_SPEED + b.y * 7, 1, 1, 0, nullptr, -1});
+                    Shot &s = shots_.back();
+                    s.cone = cone_next_;
+                    s.len = b.len;
+                    s.wid = b.wid;
+                    s.rot = b.rot;
                 }
                 break;
             case 2:
@@ -1083,7 +1101,7 @@ void RailGame::draw_puffs() {
         float w = p.size * PX, h = w;
         if (p.sprite[0] == 'e') w = h = p.size * PX * (0.3f + 0.7f * k);  // the ball's fire shrinks
         if (t->w > 0 && t->h > 0) h = w * t->h / t->w;
-        sprite(p.sprite, sx(p.x), sy(p.y), w, h, p.rot, with_alpha(p.color, p.alpha * k));
+        sprite(p.sprite, sx(p.x), sy(p.y), w, h, p.rot, with_alpha(p.color, p.alpha * k), false, false);
     }
 }
 
@@ -1755,11 +1773,11 @@ void RailGame::draw_booms() {
             if (!glow) continue;
             float s = size * (0.09f + 0.91f * t);
             float a = t < 0.47f ? 0.5f : 0.5f * (1 - (t - 0.47f) / 0.53f);
-            sprite("sprite_toonGlow_a", x, y, s, s, 0, with_alpha(C_WHITE, a));
+            sprite("sprite_toonGlow_a", x, y, s, s, 0, with_alpha(C_WHITE, a), false, false);
         } else {
             float a = t > 0.7f ? (1 - t) / 0.3f : 1.0f;
             if (tex("particles")) {
-                sprite("particles", x, y, size, size, b.rot, with_alpha(C_WHITE, a));
+                sprite("particles", x, y, size, size, b.rot, with_alpha(C_WHITE, a), false, false);
             } else {
                 draw::rect(x - size / 6, y - size / 6, size / 3, size / 3, with_alpha(RGBA8(255, 220, 235, 255), a));
             }
@@ -2096,15 +2114,19 @@ void RailGame::draw() {
         draw_loading();
         return;
     }
+    const bool torn = scene_begin();
     draw_background();
     draw_girl();
     if (phase_ != Photo && phase_ != Results) {
         draw_reticles();
         draw_enemies();
+        draw_booms();  // the original's shots and ship fly above the explosions
+        draw_bullets();
         draw_player();
         draw_special_bar();
+    } else {
+        draw_booms();
     }
-    draw_booms();
     draw_puffs();
     draw_waifu();
     draw_bomb();
@@ -2114,8 +2136,8 @@ void RailGame::draw() {
         draw::rect(sx(s.x) - r / 2, sy(s.y) - r / 2, r, r, with_alpha(s.color, a));
     }
     if (flash_screen_ > 0) draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(255, 255, 255, static_cast<int>(flash_screen_ * 160)));
-    if (glitch_fx_t_ >= 0) {
-        // GlitchPowerUp / Exit: 0.5 s of scanline jitter and digital glitch,
+    if (glitch_fx_t_ >= 0 && !torn) {
+        // GlitchPowerUp / Exit without the scene texture: 0.5 s of scanline jitter and digital glitch,
         // strongest in the middle; here torn colour strips across the screen
         float k = 1 - std::fabs(glitch_fx_t_ / 0.25f - 1);
         unsigned seed = static_cast<unsigned>(glitch_fx_t_ * 60) * 2654435761u + 7;
@@ -2133,6 +2155,73 @@ void RailGame::draw() {
     if (warn_ && warn_t_ >= 0) warn_ui_->draw(warn_root_, 0, 0);
     draw_hud();
     draw_overlay();
+    if (torn) scene_end();
+}
+
+// From here on everything is drawn into scene_. False: straight to the
+// screen as always.
+bool RailGame::scene_begin() {
+    if (!glitch_on_ && glitch_fx_t_ < 0) return false;
+    if (!scene_ && !scene_failed_) {
+        scene_ = vita2d_create_empty_texture_rendertarget(SCREEN_W, SCREEN_H, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+        scene_failed_ = !scene_;
+        if (scene_) vita2d_texture_set_filters(scene_, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+        if (!scene_) log_printf("glitch: no memory for the scene texture");
+    }
+    if (!scene_) return false;
+    // not vita2d_start_drawing: that would empty the vertex pool in mid-frame
+    vita2d_end_drawing();
+    vita2d_start_drawing_advanced(scene_, 0);
+    draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(0, 0, 0, 255));  // the last frame is still in it
+    return true;
+}
+
+void RailGame::scene_end() {
+    // blending left holes in the alpha channel: fill it (adds black, alpha 1)
+    vita2d_set_blend_mode_add(1);
+    draw::rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(0, 0, 0, 255));
+    vita2d_set_blend_mode_add(0);
+    vita2d_end_drawing();
+    vita2d_start_drawing_advanced(nullptr, 0);
+
+    // k: 0.5 s of torn lines when the glitch goes on or off, strongest in the middle
+    const float k = glitch_fx_t_ >= 0 ? std::max(0.0f, 1 - std::fabs(glitch_fx_t_ / 0.25f - 1)) : 0;
+    const float split = (glitch_on_ ? 2.5f + std::sin(time_ * 9) : 0) + 5 * k;
+    const unsigned frame_seed = static_cast<unsigned>(time_ * 30) * 2654435761u + 7;
+    auto next = [](unsigned &s) {
+        s = s * 1664525u + 1013904223u;
+        return ((s >> 8) & 0xFFFF) / 65535.0f;
+    };
+    // the whole picture a little wider, so that no edge stays empty
+    auto layer = [&](float dx, unsigned tint) {
+        if (k <= 0.02f) {
+            vita2d_draw_texture_tint_scale(scene_, dx - split, 0, (SCREEN_W + 2 * split) / SCREEN_W, 1, tint);
+            return;
+        }
+        constexpr int kLine = 4;
+        const float reach = 26 * k;
+        unsigned seed = frame_seed;  // the same lines for both colours
+        for (int y = 0; y < SCREEN_H; y += kLine) {
+            float off = (next(seed) * 2 - 1) * reach;
+            vita2d_draw_texture_tint_part_scale(scene_, dx - split - reach + off, y, 0, y, SCREEN_W, kLine,
+                                                (SCREEN_W + 2 * (split + reach)) / SCREEN_W, 1, tint);
+        }
+    };
+    layer(-split, RGBA8(255, 0, 255, 255));
+    vita2d_set_blend_mode_add(1);
+    layer(split, RGBA8(0, 255, 0, 255));
+    vita2d_set_blend_mode_add(0);
+    if (k <= 0.02f) return;
+    // digital glitch: black bars and bars of wrong colours
+    unsigned seed = frame_seed ^ 0x5bd1e995u;
+    const int bars = 3 + static_cast<int>(k * 7);
+    for (int i = 0; i < bars; i++) {
+        float x = next(seed) * SCREEN_W - 60, y = next(seed) * SCREEN_H, w = 14 + next(seed) * 130;
+        static const unsigned kCol[] = {static_cast<unsigned>(RGBA8(0, 0, 0, 255)), static_cast<unsigned>(RGBA8(94, 122, 150, 220)),
+                                        static_cast<unsigned>(RGBA8(0, 0, 0, 255)), static_cast<unsigned>(RGBA8(130, 20, 90, 200)),
+                                        static_cast<unsigned>(RGBA8(30, 120, 60, 200))};
+        draw::rect(x, y, w, 8, kCol[i % 5]);
+    }
 }
 
 void RailGame::draw_background() {
@@ -2260,7 +2349,7 @@ void RailGame::draw_enemies() {
         if (tex(f)) {
             const Texture *t = tex(f);
             float k = 0.7f * PX / 128.0f;
-            sprite(f, sx(c.x), sy(c.y), t->w * k, t->h * k, 0, with_alpha(C_WHITE, a));
+            sprite(f, sx(c.x), sy(c.y), t->w * k, t->h * k, 0, with_alpha(C_WHITE, a), false, false);
             continue;
         }
         sprite(data_.coin_sprite, sx(c.x), sy(c.y), 0.5f * PX, 0.5f * PX, time_ * 180, with_alpha(C_WHITE, a));
@@ -2279,16 +2368,24 @@ void RailGame::draw_enemies() {
             draw::text(x, y, out, 1.0f, std::to_string(p.value), 1);
         }
     }
-    // enemy bullets
+}
+
+// ShootSpriteChanger: four pictures in their own colours, 0.02 s each, with a
+// short dark trail
+void RailGame::draw_bullets() {
     std::string frame = data_.enemy_bullet_sprite;
     if (!data_.enemy_bullet_frames.empty()) {
         frame = data_.enemy_bullet_frames[static_cast<int>(time_ / 0.02f) % data_.enemy_bullet_frames.size()];
     }
     for (const Bullet &b : bullets_) {
-        unsigned c = b.red ? RGBA8(255, 110, 110, 255) : RGBA8(110, 190, 255, 255);
-        float size = 0.36f * PX;
-        sprite(frame, sx(b.x), sy(b.y), size, size, 0, c);
-        if (!tex(frame)) draw::rect(sx(b.x) - 5, sy(b.y) - 5, 10, 10, c);
+        constexpr float size = 0.228f * PX;
+        for (int k = 3; k >= 1; k--) {
+            float back = std::min(b.age * b.speed, k * 0.075f);
+            float s = size * (1 - 0.2f * k);
+            sprite(frame, sx(b.x - b.vx * back), sy(b.y - b.vy * back), s, s, 0, RGBA8(0, 0, 0, 130 - 30 * k));
+        }
+        sprite(frame, sx(b.x), sy(b.y), size, size, 0, C_WHITE);
+        if (!tex(frame)) draw::rect(sx(b.x) - 5, sy(b.y) - 5, 10, 10, b.red ? RGBA8(255, 110, 110, 255) : RGBA8(110, 190, 255, 255));
     }
 }
 
@@ -2333,24 +2430,24 @@ void RailGame::draw_player() {
             draw::rect(x - 2, y - 14, 4, 28, RGBA8(180, 240, 255, 255));
             continue;
         }
-        // the sprite points right; the shots fly up (rot -90 in the prefab)
+        // the tip of the drop points right in the picture and down in flight
+        // (rot -90 in the prefab): the wide cyan end is on top
         if (s.kind == 1) {
-            float k = 0.5f * std::min(4.0f, 1 + s.age * 7);
-            float rot = std::atan2(s.vy, s.vx) / DEG;
-            sprite(shot_sprite_, x, y, 0.25f * k * PX * 2, 0.15f * k * PX * 2, rot, C_WHITE);
+            float k = std::min(4.0f, 1 + s.age * 7);
+            sprite(shot_sprite_, x, y, s.len * k * PX, s.wid * k * PX, s.rot, C_WHITE);
         } else if (s.kind == 2) {
-            // three parallel beams of SHOOT_111 (turned by -90 degrees, the
-            // outer ones 0.8 wide), tilted along the flight
+            // three parallel ovals of SHOOT_111, 0.45 wide, the outer ones
+            // flatter and a little lower, tilted along the flight
             static const float kOff[3] = {0, -0.31f, 0.3f};
-            float rot = std::atan2(s.vy, s.vx) / DEG - 180;
+            float rot = std::atan2(s.vy, s.vx) / DEG - 90;
             for (int b = 0; b < s.beams; b++)
-                sprite(shot_sprite_, x + kOff[b] * PX, y, (b == 0 ? 1.0f : 0.8f) * 0.333f * PX, 0.333f * PX, rot,
-                       C_WHITE);
+                sprite(shot_sprite_, x + kOff[b] * PX, y + (b == 0 ? 0 : 0.082f * PX), 0.45f * PX,
+                       (b == 0 ? 0.333f : 0.266f) * PX, rot, C_WHITE);
         } else {
             static const float kOff[3] = {0, -0.31f, 0.3f};
             for (int b = 0; b < s.beams; b++) {
                 float w = (b == 0 ? 1.0f : 0.8f) * PX, h = (b == 0 ? 0.333f : 0.266f) * PX;
-                sprite(shot_sprite_, x + kOff[b] * PX, y + (b == 0 ? 0 : 5), w, h, 90, C_WHITE);
+                sprite(shot_sprite_, x + kOff[b] * PX, y + (b == 0 ? 0 : 5), w, h, -90, C_WHITE);
             }
         }
     }
@@ -2365,7 +2462,7 @@ void RailGame::draw_player() {
             if (len <= 0) continue;
             float ang = std::atan2(y1 - y0, x1 - x0) / DEG;
             sprite("SHOOT_TRAIL_BALL", sx((x0 + x1) / 2), sy((y0 + y1) / 2), len * PX + 1, 0.4f * PX * (1 - age / 0.5f), ang,
-                   with_alpha(C_WHITE, 1 - age / 0.5f));
+                   with_alpha(C_WHITE, 1 - age / 0.5f), false, false);
         }
         // the ball: a white wireframe sphere (Unity sphere mesh with a
         // wireframe shader), 2 world units wide, turning as it rolls; the
@@ -2414,7 +2511,8 @@ void RailGame::draw_player() {
         draw::text(sx(px_), sy(py_ + 1.3f), with_alpha(pickup_color_, a), 1.1f, pickup_text_, 1);
     }
     if (!player_visible_ || dead_timer_ > 0) return;
-    if (invuln_ > 0 && std::fmod(invuln_, 0.06f) < 0.03f) return;
+    const bool safe = shield_ && invuln_ > 0;
+    if (safe) draw_shield();
     const std::vector<std::string> *frames = &ship_idle_;
     if (pvx_ < -0.3f && !ship_left_.empty()) frames = &ship_left_;
     if (pvx_ > 0.3f && !ship_right_.empty()) frames = &ship_right_;
@@ -2422,12 +2520,75 @@ void RailGame::draw_player() {
     float w = data_.ship_w * PX, h = data_.ship_h * PX;
     if (tex(name)) {
         sprite(name, sx(px_ - 0.081f), sy(py_ - 0.135f), w, h, 0, RGBA8(0, 0, 0, 117));
-        sprite(name, sx(px_), sy(py_), w, h, 0, C_WHITE);
+        const Texture *shape = safe ? cyan_ship(name) : nullptr;
+        sprite(shape ? shape : tex(name), sx(px_), sy(py_), w, h, 0, C_WHITE);
     } else {
         float x = sx(px_), y = sy(py_);
         vita2d_draw_fill_circle(x, y, 18, RGBA8(90, 200, 255, 255));
         vita2d_draw_fill_circle(x, y - 10, 8, C_WHITE);
     }
+}
+
+// The ship's picture in cyan: the shape is all one colour, only a trace of the
+// picture shows. Made when it is needed for the first time.
+const Texture *RailGame::cyan_ship(const std::string &name) {
+    auto it = cyan_.find(name);
+    if (it != cyan_.end()) return it->second.tex ? &it->second : nullptr;
+    Texture &out = cyan_[name];
+    const Texture *src = tex(name);
+    if (!src || vita2d_texture_get_format(src->tex) != SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR) return nullptr;
+    vita2d_texture *t = vita2d_create_empty_texture_format(src->w, src->h, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    if (!t) return nullptr;
+    const unsigned char *from = static_cast<const unsigned char *>(vita2d_texture_get_datap(src->tex));
+    unsigned char *to = static_cast<unsigned char *>(vita2d_texture_get_datap(t));
+    const unsigned fs = vita2d_texture_get_stride(src->tex), ts = vita2d_texture_get_stride(t);
+    for (int y = 0; y < src->h; y++)
+        for (int x = 0; x < src->w; x++) {
+            const unsigned char *p = from + static_cast<size_t>(y) * fs + x * 4;
+            unsigned char *q = to + static_cast<size_t>(y) * ts + x * 4;
+            const int grey = (p[0] + p[1] + p[2]) / 3;
+            q[0] = static_cast<unsigned char>(70 + grey * 50 / 255);
+            q[1] = static_cast<unsigned char>(222 + grey * 33 / 255);
+            q[2] = static_cast<unsigned char>(238 + grey * 17 / 255);
+            q[3] = p[3];
+        }
+    vita2d_texture_set_filters(t, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    out = *src;  // size and cut border
+    out.tex = t;
+    return &out;
+}
+
+void RailGame::free_cyan() {
+    if (cyan_.empty()) return;
+    vita2d_wait_rendering_done();
+    for (auto &kv : cyan_)
+        if (kv.second.tex) vita2d_free_texture(kv.second.tex);
+    cyan_.clear();
+}
+
+// The ring around the ship while nothing can hit it: 1.22 units, thin, pink,
+// with a bright spark running round it.
+void RailGame::draw_shield() {
+    const float cx = sx(px_), cy = sy(py_ + 0.06f);
+    static const float kRing[5][2] = {{0, 0.95f}, {-1, 0.55f}, {1, 0.55f}, {-2.2f, 0.2f}, {2.2f, 0.2f}};
+    constexpr int kSeg = 64;
+    for (const auto &ring : kRing) {
+        const float r = 1.22f * PX + ring[0];
+        const unsigned c = with_alpha(RGBA8(255, 96, 150, 255), ring[1]);
+        float x0 = cx + r, y0 = cy;
+        for (int i = 1; i <= kSeg; i++) {
+            const float a = i * 2 * 3.14159265f / kSeg;
+            const float x1 = cx + std::cos(a) * r, y1 = cy + std::sin(a) * r;
+            vita2d_draw_line(x0, y0, x1, y1, c);
+            x0 = x1;
+            y0 = y1;
+        }
+    }
+    const float a = std::fmod(time_ * 4.8f, 6.2831853f);
+    const float x = cx + std::cos(a) * 1.22f * PX, y = cy + std::sin(a) * 1.22f * PX;
+    const float pulse = 1 + 0.2f * std::sin(time_ * 31);
+    sprite("sprite_toonGlow_a", x, y, 44 * pulse, 44 * pulse, 0, RGBA8(255, 70, 130, 230), false, false);
+    sprite("sprite_toonGlow_a", x, y, 20 * pulse, 20 * pulse, 0, RGBA8(255, 225, 235, 255), false, false);
 }
 
 UiNode *RailGame::hud_node(const std::string &path) {
@@ -2451,10 +2612,10 @@ void RailGame::setup_hud() {
         n->has_image = true;
         n->sprite = opts_.money ? "MONEY" : bikes::special(opts_.special).sprite;
     }
-    // the diamond's prismatic material: its texture without the shader
+    // the diamond's prismatic material: every facet with its own rainbow (fx.hpp)
     if (UiNode *n = hud_node("Gui_PlayerHD_Main/TopBar/TopBarMiddle")) {
         n->has_image = tex("FRONT") != nullptr;
-        n->sprite = "FRONT";
+        n->sprite = "PRISMFX_FRONT";
         n->uv_x = n->uv_y = 0;  // the menu's scrolling prism, not wanted here
     }
     if (hud_skip_) hud_skip_->on = true;
@@ -2494,15 +2655,7 @@ void RailGame::draw_original_hud() {
     if (UiNode *n = hud_node(M + "SpecialReady/Tutorial_Special"))
         n->on = (charges_ > 0 || ready_t_ > 0) && std::fmod(time_, 0.5f) < 0.25f;
     if (UiNode *n = hud_node("SpecialGlitch")) n->on = glitch_on_;
-    // prismatic diamond: a slowly turning rainbow over its grey picture
-    if (UiNode *n = hud_node(M + "TopBar/TopBarMiddle")) {
-        float h = std::fmod(time_ * 0.25f, 1.0f) * 6;
-        int i = static_cast<int>(h);
-        float f = h - i;
-        float rgb[6][3] = {{1, f, 0}, {1 - f, 1, 0}, {0, 1, f}, {0, 1 - f, 1}, {f, 0, 1}, {1, 0, 1 - f}};
-        auto c = [&](int k) { return static_cast<int>(150 + 105 * rgb[i % 6][k]); };
-        n->tint = RGBA8(c(0), c(1), c(2), 255);
-    }
+
     UiNode *boss = hud_node("EnemyHud");
     if (boss) boss->on = false;
     if (boss && phase_ == Boss && boss_enemy_ >= 0 && warn_t_ < 0) {
@@ -2859,6 +3012,6 @@ void RailGame::draw_bomb() {
         float x = bomb_x_ + std::cos(ang) * r, y = bomb_y_ + std::sin(ang) * r;
         // the drop's picture points right: turned to point outwards
         sprite(t ? name : "", sx(x), sy(y), size * aspect, size, bomb_hearts_ ? 0 : i * 15.0f,
-               t ? col : RGBA8(120, 240, 255, static_cast<int>(a * 255)));
+               t ? col : RGBA8(120, 240, 255, static_cast<int>(a * 255)), false, false);
     }
 }

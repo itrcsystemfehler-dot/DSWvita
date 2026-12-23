@@ -49,6 +49,21 @@ inline const Bike &get(int i) {
     return kBikes[i < 0 || i >= kCount ? 0 : i];
 }
 
+// BulletPlayer_FJ_Cone: the five beams of the spread shot around the middle
+// of the group (canvas units; rot as in Unity, counter-clockwise).
+constexpr int kSpread = 5;
+struct SpreadBeam {
+    float x, y, len, wid, rot;
+};
+inline const SpreadBeam &spread(int i) {
+    static const SpreadBeam kBeams[kSpread] = {{-0.4f, 0.3f, 0.213f, 0.133f, -80},
+                                               {-0.2f, 0.4f, 0.266f, 0.167f, -85},
+                                               {-0.017f, 0.5f, 0.319f, 0.2f, -90},
+                                               {0.2f, 0.4f, 0.266f, 0.167f, -95},
+                                               {0.4f, 0.3f, 0.213f, 0.133f, -100}};
+    return kBeams[i < 0 || i >= kSpread ? 0 : i];
+}
+
 // Specials, in the order of the SpecialSelect buttons.
 enum Special { Bomb = 0, Slow, IncSpeed, Ball, Waifu, kSpecials };
 

@@ -219,6 +219,7 @@ private:
     std::vector<std::string> auto_;
     std::map<std::string, UiNode *> cache_;
     unsigned frame_ = 0;
+    float fx_time_ = 0;  // clock of the prismatic pictures
 
     struct Clip {
         float x0, y0, x1, y1;
