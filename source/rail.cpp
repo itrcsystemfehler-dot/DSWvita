@@ -53,6 +53,56 @@ bool starts_with(const std::string &s, const std::string &p) {
     return s.size() >= p.size() && s.compare(0, p.size(), p) == 0;
 }
 
+// Coloured triangles collected into one draw call. Positions in pixels, the
+// colours are interpolated (alpha 0 at the rim makes a soft glow).
+class Mesh {
+public:
+    void tri(float x0, float y0, unsigned c0, float x1, float y1, unsigned c1, float x2, float y2, unsigned c2) {
+        put(x0, y0, c0);
+        put(x1, y1, c1);
+        put(x2, y2, c2);
+    }
+    // a, b on one side, c, d on the other (a-b-d-c around the quad)
+    void quad(float ax, float ay, unsigned ca, float bx, float by, unsigned cb, float cx, float cy, unsigned cc, float dx,
+              float dy, unsigned cd) {
+        tri(ax, ay, ca, bx, by, cb, cx, cy, cc);
+        tri(bx, by, cb, cx, cy, cc, dx, dy, cd);
+    }
+    void line(float x0, float y0, float x1, float y1, float width, unsigned c) {
+        float dx = x1 - x0, dy = y1 - y0, len = std::sqrt(dx * dx + dy * dy);
+        if (len < 0.01f) return;
+        float nx = -dy / len * width / 2, ny = dx / len * width / 2;
+        quad(x0 + nx, y0 + ny, c, x1 + nx, y1 + ny, c, x0 - nx, y0 - ny, c, x1 - nx, y1 - ny, c);
+    }
+    void flush() {
+        // the index buffer of vita2d is 16 bit; keep a reserve in its pool for
+        // the HUD, which is drawn later in the same frame
+        constexpr unsigned kReserve = 256 * 1024;
+        size_t n = std::min<size_t>(v_.size(), 65535 / 3 * 3);
+        unsigned bytes = static_cast<unsigned>(n * sizeof(vita2d_color_vertex));
+        if (n > 0 && vita2d_pool_free_space() > bytes + kReserve) {
+            void *p = vita2d_pool_memalign(bytes, sizeof(vita2d_color_vertex));
+            if (p) {
+                std::copy(v_.begin(), v_.begin() + static_cast<long>(n), static_cast<vita2d_color_vertex *>(p));
+                vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, static_cast<vita2d_color_vertex *>(p), n);
+            }
+        }
+        v_.clear();
+    }
+
+private:
+    void put(float x, float y, unsigned c) {
+        vita2d_color_vertex p;
+        p.x = x;
+        p.y = y;
+        p.z = 0.5f;
+        p.color = c;
+        v_.push_back(p);
+    }
+    std::vector<vita2d_color_vertex> v_;
+};
+Mesh mesh;  // shared, keeps its memory
+
 const char *kSpikeAI[] = {"Spike1_CircleLeft_AI", "Spike2_Left_AI", "Spike3_Down_AI", "Spike4_Right_AI",
                           "Spike5_CircleRight_AI"};
 
@@ -346,6 +396,7 @@ void RailGame::preload() {
                 for (const auto &k : kv.second.sprites) add(k.second);
     for (const PowerUpDef &p : st_->powerups) add(p.sprite);
     add("SHOOT_3_66e724");  // the bomb's ring
+    add("SHOOT_PERSEGUIDOR_PLAYER");  // the tails of its drops
     for (const char *s : {"ASSISTANT_1", "ASSISTANT_2", "ASSISTANT_3", "ASSISTANT_4", "MISSILE_SHOT_31e93d", "SHOOT_9"})
         add(s);
     for (const GameData::Assistant &a : data_.assistants) {
@@ -368,7 +419,7 @@ void RailGame::preload() {
             for (const char *s : {"BAR_EMPTY_2", "BAR_FILL_1", "SPEED_PARTICLE", "GLITCH"}) add(s);
             break;
         case bikes::Ball:
-            for (const char *s : {"explosion_2", "explosion_2_00", "SHOOT_TRAIL_BALL"}) add(s);
+            for (const char *s : {"explosion_2", "explosion_2_00"}) add(s);
             break;
         case bikes::Waifu:
             for (const char *s : {"PW", "PA", "PI", "PF", "PU", "PH"}) add(s);
@@ -782,12 +833,13 @@ void RailGame::update_player(float dt, const Input &in) {
                 // per second around its middle
                 cone_next_ = (cone_next_ + 1) % 64;
                 cones_[cone_next_] = Cone();
-                cones_[cone_next_].beams = 5;
+                cones_[cone_next_].beams = 31;
                 for (int k = 0; k < bikes::kSpread; k++) {
                     const bikes::SpreadBeam &b = bikes::spread(k);
                     shots_.push_back({px_ + b.x, py_ + b.y, b.x * 7, BULLET_SPEED + b.y * 7, 1, 1, 0, nullptr, -1});
                     Shot &s = shots_.back();
                     s.cone = cone_next_;
+                    s.beam = k;
                     s.len = b.len;
                     s.wid = b.wid;
                     s.rot = b.rot;
@@ -1045,27 +1097,18 @@ void RailGame::update_balls(float dt) {
         // 50 HP to every garment it flies into
         int id = hit_clothes(b.x + cam_x_, b.y + cam_y_, b.cloth_hit, b.ncloth, 50);
         if (id >= 0 && b.ncloth < 8) b.cloth_hit[b.ncloth++] = id;
-        // the particle ball: explosion_2_00, 40 per second, 0.4 s, size 1.7,
-        // speed 5, white to red at alpha 0.26, fading out
-        b.emit += dt * 40;
-        while (b.emit >= 1) {
-            b.emit -= 1;
-            float a = rnd() * 360 * DEG, sp = 5.0f / UNIT_SCALE * rnd();
-            float k = rnd();
-            unsigned c = RGBA8(255, static_cast<int>(255 * (1 - k)), static_cast<int>(255 * (1 - k)), 255);
-            puffs_.push_back({b.x, b.y, std::cos(a) * sp, std::sin(a) * sp, 0.4f, 0.4f, 1.7f / UNIT_SCALE, rnd() * 360, c,
-                              0.26f, tex("explosion_2") ? "explosion_2" : "explosion_2_00"});
-        }
-        // trail points (newest first)
-        for (int k = std::min(b.ntrail, 15); k > 0; k--) {
-            b.trail_x[k] = b.trail_x[k - 1];
-            b.trail_y[k] = b.trail_y[k - 1];
-            b.trail_t[k] = b.trail_t[k - 1];
+        // path points, newest first (one per frame, at most about 60 a second)
+        if (b.ntrail < 2 || b.age - b.trail_t[1] > 0.016f) {
+            for (int k = std::min(b.ntrail, Ball::kTrail - 1); k > 0; k--) {
+                b.trail_x[k] = b.trail_x[k - 1];
+                b.trail_y[k] = b.trail_y[k - 1];
+                b.trail_t[k] = b.trail_t[k - 1];
+            }
+            b.ntrail = std::min<int>(Ball::kTrail, b.ntrail + 1);
         }
         b.trail_x[0] = b.x;
         b.trail_y[0] = b.y;
         b.trail_t[0] = b.age;
-        b.ntrail = std::min(16, b.ntrail + 1);
         bool gone = b.age > 5 || std::fabs(b.x) > 10 || std::fabs(b.y) > 6;
         if (gone) {
             balls_[i] = balls_.back();
@@ -1259,6 +1302,8 @@ void RailGame::update_shots(float dt) {
         s.x += s.vx * dt;
         s.y += s.vy * dt;
         bool gone = s.y > 5.5f || std::fabs(s.x) > 9;
+        // a beam of the spread shot that a garment has used up
+        if (s.cone >= 0 && !(cones_[s.cone].beams & (1u << s.beam))) gone = true;
         float reach = s.kind == 1 ? 0.15f * std::min(4.0f, 1 + s.age * 7) : 0.2f;
         // SPEED GLITCH sets the main shot (PlayerBullet) to 2000
         int damage = glitch_on_ && s.kind == 0 ? 2000 : kShotDamage[s.kind];
@@ -1288,35 +1333,44 @@ void RailGame::update_shots(float dt) {
             }
             if (hit) break;
         }
-        // as in the original the clothes never stop a shot: each garment it
-        // flies into takes one hit and costs one of its beams, the rest flies
-        // on to the enemies behind or on the clothes
+        // BulletPlayerController: the box of the whole shot, not its middle,
+        // touches the clothes. Every garment it flies into takes one hit and
+        // uses up one beam (several garments in one frame: several beams); the
+        // rest flies on, without beams the shot is gone.
+        auto cloth_spark = [&](float x, float y) {
+            for (int k = 0; k < 3; k++) explode(x, y, 0.5f, RGBA8(255, 225, 110, 255));
+        };
         if (!gone && s.cone >= 0) {
             Cone &c = cones_[s.cone];
-            if (c.beams <= 0) {
-                gone = true;
-            } else {
-                int id = hit_clothes(s.x + cam_x_, s.y + cam_y_, c.cloth_hit, c.ncloth, kClothDamage[s.kind]);
-                if (id >= 0) {
-                    if (c.ncloth < 6) {
-                        c.cloth_hit[c.ncloth++] = id;
-                    } else {
-                        c.cloth_hit[5] = id;
-                    }
-                    if (--c.beams <= 0) gone = true;
+            const unsigned bit = 1u << s.beam;
+            if ((c.beams & (~c.beams + 1)) == bit) {  // the leftmost beam left tests for all five
+                // BoxCollider2D 0.98 x 0.48 at (0, 0.36), growing with the group
+                const float k = 1 + s.age * 7;
+                const bikes::SpreadBeam &b = bikes::spread(s.beam);
+                const float x = s.x - b.x * k, y = s.y - b.y * k + 0.36f * k;
+                while (c.beams) {
+                    int id = hit_clothes(x + cam_x_, y + cam_y_, c.cloth_hit, c.ncloth, kClothDamage[s.kind], 0.49f * k, 0.24f * k);
+                    if (id < 0) break;
+                    if (c.ncloth < 6) c.cloth_hit[c.ncloth++] = id;  // five beams: never full
+                    unsigned last = 16;
+                    while (!(c.beams & last)) last >>= 1;
+                    c.beams &= ~last;
+                    cloth_spark(x, y);
                 }
+                if (!(c.beams & bit)) gone = true;
             }
         } else if (!gone) {
-            int id = hit_clothes(s.x + cam_x_, s.y + cam_y_, s.cloth_hit, s.ncloth, kClothDamage[s.kind]);
-            if (id >= 0) {
-                if (s.ncloth < 6) {
-                    s.cloth_hit[s.ncloth++] = id;
-                } else {
-                    s.cloth_hit[5] = id;
-                }
-                if (--s.beams <= 0) gone = true;
+            // BoxCollider2D 1.13 x 0.75 at (0, -0.06), focus and magnetic
+            while (s.beams > 0) {
+                int id = hit_clothes(s.x + cam_x_, s.y - 0.06f + cam_y_, s.cloth_hit, s.ncloth, kClothDamage[s.kind], 0.565f, 0.375f);
+                if (id < 0) break;
+                if (s.ncloth < 6) s.cloth_hit[s.ncloth++] = id;  // three beams: never full
+                s.beams--;
+                cloth_spark(s.x, s.y);
             }
+            if (s.beams <= 0) gone = true;
         }
+        if (gone && s.cone >= 0) cones_[s.cone].beams &= ~(1u << s.beam);
         if (gone) {
             shots_[i] = shots_.back();
             shots_.pop_back();
@@ -1357,8 +1411,9 @@ int RailGame::hit_clothes(float x, float y, int skip, int damage) {
     return -1;
 }
 
-int RailGame::hit_clothes(float x, float y, const int *skip, int nskip, int damage) {
+int RailGame::hit_clothes(float x, float y, const int *skip, int nskip, int damage, float hw, float hh) {
     if (damage <= 0) damage = CLOTH_DAMAGE;
+    const Box shot{x, y, hw * 2, hh * 2, true};
     auto skipped = [&](int id) {
         for (int k = 0; k < nskip; k++)
             if (skip[k] == id) return true;
@@ -1366,7 +1421,7 @@ int RailGame::hit_clothes(float x, float y, const int *skip, int nskip, int dama
     };
     for (const GroupDef &g : st_->groups) {
         for (const PieceDef &p : g.pieces) {
-            if (!piece_open(g, p) || !p.col.contains(x, y)) continue;
+            if (!piece_open(g, p) || !p.col.overlaps(shot)) continue;
             if (skipped(p.id)) continue;
             PartRt &r = pieces_[p.id];
             r.hp -= damage;
@@ -1382,7 +1437,7 @@ int RailGame::hit_clothes(float x, float y, const int *skip, int nskip, int dama
             }
             return p.id;
         }
-        if (group_open(g) && g.col.contains(x, y)) {
+        if (group_open(g) && g.col.overlaps(shot)) {
             if (skipped(100000 + g.id)) continue;
             PartRt &r = groups_[g.id];
             r.hp -= damage;
@@ -2389,6 +2444,98 @@ void RailGame::draw_bullets() {
     }
 }
 
+// PlayerSpecial_Ball as in the screenshot of the original: a dark sphere with
+// the green-white wires of the Unity sphere mesh (a cube of 8 x 8 squares per
+// side, each cut in two), the black drop of its trail over the last 0.5 s of
+// the path, and (newest ball) three fading wire copies right behind it.
+void RailGame::draw_ball(const Ball &b, bool ghosts) {
+    const float r = 1.0f * PX;
+    // trail: width 0.47, tapering to a point at the old end
+    float total = 0;
+    int n = 0;
+    for (int k = 0; k + 1 < b.ntrail && b.age - b.trail_t[k + 1] <= 0.5f; k++, n++)
+        total += std::hypot(b.trail_x[k + 1] - b.trail_x[k], b.trail_y[k + 1] - b.trail_y[k]);
+    if (total > 0.01f) {
+        auto half = [&](float f) { return 0.235f * PX * (f < 0.35f ? 1.0f : std::max(0.0f, (1 - f) / 0.65f)); };
+        const unsigned c = RGBA8(0, 0, 0, 166);
+        float done = 0;
+        for (int k = 0; k < n; k++) {
+            float x0 = sx(b.trail_x[k]), y0 = sy(b.trail_y[k]), x1 = sx(b.trail_x[k + 1]), y1 = sy(b.trail_y[k + 1]);
+            float len = std::hypot(x1 - x0, y1 - y0);
+            if (len < 0.01f) continue;
+            float w0 = half(done / total);
+            done += len / PX;
+            float w1 = half(std::min(1.0f, done / total));
+            float nx = -(y1 - y0) / len, ny = (x1 - x0) / len;
+            mesh.quad(x0 + nx * w0, y0 + ny * w0, c, x1 + nx * w1, y1 + ny * w1, c, x0 - nx * w0, y0 - ny * w0, c, x1 - nx * w1,
+                      y1 - ny * w1, c);
+        }
+        mesh.flush();
+    }
+
+    struct Edge {
+        float a[3], b[3];
+    };
+    static const std::vector<Edge> kEdges = [] {
+        std::vector<Edge> out;
+        constexpr int kN = 8;
+        for (int axis = 0; axis < 3; axis++) {
+            for (float side : {-1.0f, 1.0f}) {
+                auto point = [&](int i, int j, float *p) {
+                    p[axis] = side;
+                    p[(axis + 1) % 3] = 2.0f * i / kN - 1;
+                    p[(axis + 2) % 3] = 2.0f * j / kN - 1;
+                    float l = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+                    for (int q = 0; q < 3; q++) p[q] /= l;
+                };
+                auto edge = [&](int i0, int j0, int i1, int j1) {
+                    Edge e;
+                    point(i0, j0, e.a);
+                    point(i1, j1, e.b);
+                    out.push_back(e);
+                };
+                for (int i = 0; i <= kN; i++) {
+                    for (int j = 0; j <= kN; j++) {
+                        if (i < kN) edge(i, j, i + 1, j);
+                        if (j < kN) edge(i, j, i, j + 1);
+                        if (i < kN && j < kN) edge(i, j, i + 1, j + 1);
+                    }
+                }
+            }
+        }
+        return out;
+    }();
+
+    // the object turns with its direction of flight (its "down" points ahead)
+    const float dir = std::atan2(b.vy, b.vx) + 90 * DEG;
+    const float cz = std::cos(dir), sz = std::sin(dir);
+    auto turn = [&](const float *p, float &x, float &y) {
+        x = (p[0] * cz - p[1] * sz) * r;
+        y = -(p[0] * sz + p[1] * cz) * r;
+        return p[2];
+    };
+    auto wires = [&](float ox, float oy, float width, unsigned c) {
+        for (const Edge &e : kEdges) {
+            float x0, y0, x1, y1;
+            if (turn(e.a, x0, y0) < -0.02f || turn(e.b, x1, y1) < -0.02f) continue;  // front half only
+            mesh.line(ox + x0, oy + y0, ox + x1, oy + y1, width, c);
+        }
+    };
+    const float cx = sx(b.x), cy = sy(b.y);
+    const float v = std::max(0.01f, std::hypot(b.vx, b.vy));
+    if (ghosts) {
+        static const int kAlpha[3] = {120, 75, 40};
+        for (int g = 2; g >= 0; g--) {
+            float d = 0.35f * r * (g + 1);
+            wires(cx - b.vx / v * d, cy + b.vy / v * d, 1.2f, RGBA8(105, 100, 55, kAlpha[g]));
+        }
+        mesh.flush();
+    }
+    vita2d_draw_fill_circle(cx, cy, r, RGBA8(8, 20, 6, 225));
+    wires(cx, cy, 1.5f, RGBA8(150, 215, 140, 255));
+    mesh.flush();
+}
+
 void RailGame::draw_player() {
     for (const HelperShot &s : helper_shots_) {
         const GameData::Assistant &a = *s.as;
@@ -2417,13 +2564,14 @@ void RailGame::draw_player() {
     const Texture *shot_tex = tex(shot_sprite_);
     // the bonus stage: every beam is a MONEY_Flat note of 0.6 x 0.6
     const bool notes = money_ && tex("MONEY_Flat");
+    // left, middle, right; a garment uses up the left one first, then the
+    // middle one (screenshot of the original), the right one flies longest
+    static const float kBeamX[3] = {-0.307f, -0.017f, 0.302f};
     for (const Shot &s : shots_) {
         float x = sx(s.x), y = sy(s.y);
         if (notes) {
-            static const float kOff[3] = {0, -0.31f, 0.3f};
-            int n = s.kind == 1 ? 1 : s.beams;
-            for (int b = 0; b < n; b++)
-                sprite("MONEY_Flat", x + kOff[b] * PX, y, 0.6f * PX, 0.6f * PX, 0, C_WHITE);
+            for (int b = s.kind == 1 ? 2 : 3 - s.beams; b < 3; b++)
+                sprite("MONEY_Flat", x + (s.kind == 1 ? 0 : kBeamX[b]) * PX, y, 0.6f * PX, 0.6f * PX, 0, C_WHITE);
             continue;
         }
         if (!shot_tex) {
@@ -2438,53 +2586,18 @@ void RailGame::draw_player() {
         } else if (s.kind == 2) {
             // three parallel ovals of SHOOT_111, 0.45 wide, the outer ones
             // flatter and a little lower, tilted along the flight
-            static const float kOff[3] = {0, -0.31f, 0.3f};
             float rot = std::atan2(s.vy, s.vx) / DEG - 90;
-            for (int b = 0; b < s.beams; b++)
-                sprite(shot_sprite_, x + kOff[b] * PX, y + (b == 0 ? 0 : 0.082f * PX), 0.45f * PX,
-                       (b == 0 ? 0.333f : 0.266f) * PX, rot, C_WHITE);
+            for (int b = 3 - s.beams; b < 3; b++)
+                sprite(shot_sprite_, x + kBeamX[b] * PX, y + (b == 1 ? 0 : 0.082f * PX), 0.45f * PX,
+                       (b == 1 ? 0.333f : 0.266f) * PX, rot, C_WHITE);
         } else {
-            static const float kOff[3] = {0, -0.31f, 0.3f};
-            for (int b = 0; b < s.beams; b++) {
-                float w = (b == 0 ? 1.0f : 0.8f) * PX, h = (b == 0 ? 0.333f : 0.266f) * PX;
-                sprite(shot_sprite_, x + kOff[b] * PX, y + (b == 0 ? 0 : 5), w, h, -90, C_WHITE);
+            for (int b = 3 - s.beams; b < 3; b++) {
+                float w = (b == 1 ? 1.0f : 0.8f) * PX, h = (b == 1 ? 0.333f : 0.266f) * PX;
+                sprite(shot_sprite_, x + kBeamX[b] * PX, y + (b == 1 ? 0 : 5), w, h, -90, C_WHITE);
             }
         }
     }
-    for (const Ball &b : balls_) {
-        // SHOOT_TRAIL_BALL: 0.5 s of the path, 0.4 wide, fading out
-        bool trail = tex("SHOOT_TRAIL_BALL") != nullptr;
-        for (int k = 0; trail && k + 1 < b.ntrail; k++) {
-            float age = b.age - b.trail_t[k + 1];
-            if (age > 0.5f) break;
-            float x0 = b.trail_x[k], y0 = b.trail_y[k], x1 = b.trail_x[k + 1], y1 = b.trail_y[k + 1];
-            float len = std::sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
-            if (len <= 0) continue;
-            float ang = std::atan2(y1 - y0, x1 - x0) / DEG;
-            sprite("SHOOT_TRAIL_BALL", sx((x0 + x1) / 2), sy((y0 + y1) / 2), len * PX + 1, 0.4f * PX * (1 - age / 0.5f), ang,
-                   with_alpha(C_WHITE, 1 - age / 0.5f), false, false);
-        }
-        // the ball: a white wireframe sphere (Unity sphere mesh with a
-        // wireframe shader), 2 world units wide, turning as it rolls; the
-        // fire particles around it come from draw_puffs
-        float cx = sx(b.x), cy = sy(b.y), r = 1.0f / UNIT_SCALE * PX;
-        unsigned wc = RGBA8(255, 255, 255, 230);
-        constexpr int kSeg = 20;
-        auto ring = [&](float kx, float ky, float oy) {
-            for (int i = 0; i < kSeg; i++) {
-                float a0 = i * 2 * 3.14159265f / kSeg, a1 = (i + 1) * 2 * 3.14159265f / kSeg;
-                vita2d_draw_line(cx + std::cos(a0) * r * kx, cy + oy + std::sin(a0) * r * ky, cx + std::cos(a1) * r * kx,
-                                 cy + oy + std::sin(a1) * r * ky, wc);
-            }
-        };
-        ring(1, 1, 0);
-        float spin = b.age * 4;
-        for (int m = 0; m < 3; m++) ring(std::fabs(std::cos(spin + m * 1.0472f)), 1, 0);  // meridians
-        for (float lat : {-0.5f, 0.5f}) {
-            float w = std::sqrt(1 - lat * lat) * r;
-            vita2d_draw_line(cx - w, cy + lat * r, cx + w, cy + lat * r, wc);  // parallels
-        }
-    }
+    for (const Ball &b : balls_) draw_ball(b, &b == &balls_.back());
     for (const Helper &h : helpers_) {
         if (!h.as) continue;
         // the drones of PlayerAssistent (not the picture of the box)
@@ -2951,12 +3064,17 @@ void RailGame::draw_pause_fallback() {
 
 namespace {
 constexpr float kBombTime = 1.5f;
-constexpr float kBombEnd = 18.0f;  // radius at the end (screen 16 x 9)
+constexpr float kBombEnd = 20.0f;  // radius at the end (screen 16 x 9)
+
+// PlayerBomb_Start: scale 0.1 to 20, both ends of the curve flat
+float bomb_radius_at(float t) {
+    float k = std::max(0.0f, std::min(1.0f, t / kBombTime));
+    return 0.1f + (kBombEnd - 0.1f) * k * k * (3 - 2 * k);
+}
 }  // namespace
 
 float RailGame::bomb_radius() const {
-    float k = std::min(1.0f, bomb_t_ / kBombTime);
-    return 0.1f + (kBombEnd - 0.1f) * k;
+    return bomb_radius_at(bomb_t_);
 }
 
 void RailGame::update_bomb(float dt) {
@@ -3001,17 +3119,97 @@ void RailGame::draw_bomb() {
     if (bomb_t_ > 1.0f) a *= std::max(0.0f, 1 - (bomb_t_ - 1.0f) / (kBombTime - 1.0f));
     if (a <= 0) return;
     float r = bomb_radius();
-    float size = std::max(0.05f, r / 5) * PX;  // the drops grow with the ring (r / 5)
-    // the waifu's ring: pink PH hearts (1/0/0.476)
-    const char *name = bomb_hearts_ ? "PH" : "SHOOT_3_66e724";
-    const Texture *t = tex(name);
-    float aspect = t && t->h > 0 ? static_cast<float>(t->w) / t->h : 1.0f;
-    unsigned col = bomb_hearts_ ? RGBA8(255, 0, 121, static_cast<int>(a * 255)) : RGBA8(255, 255, 255, static_cast<int>(a * 255));
-    for (int i = 0; i < 24; i++) {
-        float ang = i * 15 * DEG;
-        float x = bomb_x_ + std::cos(ang) * r, y = bomb_y_ + std::sin(ang) * r;
-        // the drop's picture points right: turned to point outwards
-        sprite(t ? name : "", sx(x), sy(y), size * aspect, size, bomb_hearts_ ? 0 : i * 15.0f,
-               t ? col : RGBA8(120, 240, 255, static_cast<int>(a * 255)), false, false);
+    const float size = std::max(0.05f, r / 5) * PX;  // the balls grow with the ring (r / 5)
+    if (bomb_hearts_) {
+        // the waifu's ring: pink PH hearts (1/0/0.476)
+        const Texture *t = tex("PH");
+        float aspect = t && t->h > 0 ? static_cast<float>(t->w) / t->h : 1.0f;
+        for (int i = 0; i < 24; i++) {
+            float ang = i * 15 * DEG;
+            sprite(t ? "PH" : "", sx(bomb_x_ + std::cos(ang) * r), sy(bomb_y_ + std::sin(ang) * r), size * aspect, size, 0,
+                   RGBA8(255, 0, 121, static_cast<int>(a * 255)), false, false);
+        }
+        return;
     }
+    // Each drop: a round cyan ball outside and behind it, towards the bike, its
+    // TrailRenderer (0.45 wide, Shoot_Player_Mat_Trail: the picture of the main
+    // shot, cyan to green) down to where the ball was a moment ago. Length and
+    // glow are taken from a screenshot of the original.
+    const float inner = bomb_radius_at(bomb_t_ - 0.18f);
+    const float len = (r - inner) * PX, half = 0.235f * PX, tip = 0.05f * PX, halo = 0.26f * PX, rb = size / 2;
+    auto alpha = [&](int c) { return static_cast<int>(c * a); };
+    const unsigned ball_in = RGBA8(110, 255, 240, alpha(190)), ball_out = RGBA8(110, 255, 240, 0);
+    const unsigned tail_in = RGBA8(120, 245, 200, alpha(175)), tip_in = RGBA8(120, 245, 200, alpha(60)), tail_out = RGBA8(120, 245, 200, 0);
+    const unsigned shine = RGBA8(255, 40, 60, alpha(120)), shine_end = RGBA8(255, 40, 60, 0);
+    struct Drop {
+        float x, y, ix, iy, dx, dy, ang;
+    };
+    Drop drops[24];
+    int n = 0;
+    for (int i = 0; i < 24; i++) {
+        Drop d;
+        d.ang = i * 15.0f;
+        d.dx = std::cos(d.ang * DEG);
+        d.dy = -std::sin(d.ang * DEG);  // screen: y down
+        d.x = sx(bomb_x_) + d.dx * r * PX;
+        d.y = sy(bomb_y_) + d.dy * r * PX;
+        d.ix = d.x - d.dx * len;
+        d.iy = d.y - d.dy * len;
+        const float m = rb + halo;
+        if (std::max(d.x, d.ix) < -m || std::min(d.x, d.ix) > SCREEN_W + m || std::max(d.y, d.iy) < -m ||
+            std::min(d.y, d.iy) > SCREEN_H + m)
+            continue;
+        drops[n++] = d;
+    }
+    constexpr int kSeg = 20;
+    // soft glow behind the drops
+    for (int i = 0; i < n; i++) {
+        const Drop &d = drops[i];
+        for (int k = 0; k < kSeg; k++) {
+            float a0 = k * 360.0f / kSeg * DEG, a1 = (k + 1) * 360.0f / kSeg * DEG;
+            float c0 = std::cos(a0), s0 = std::sin(a0), c1 = std::cos(a1), s1 = std::sin(a1);
+            mesh.quad(d.x + c0 * rb, d.y + s0 * rb, ball_in, d.x + c1 * rb, d.y + s1 * rb, ball_in, d.x + c0 * (rb + halo),
+                      d.y + s0 * (rb + halo), ball_out, d.x + c1 * (rb + halo), d.y + s1 * (rb + halo), ball_out);
+        }
+        for (float side : {-1.0f, 1.0f}) {
+            float nx = -d.dy * side, ny = d.dx * side;
+            mesh.quad(d.x + nx * half, d.y + ny * half, tail_in, d.ix + nx * tip, d.iy + ny * tip, tip_in,
+                      d.x + nx * (half + halo), d.y + ny * (half + halo), tail_out, d.ix + nx * (tip + halo),
+                      d.iy + ny * (tip + halo), tail_out);
+        }
+    }
+    vita2d_set_blend_mode_add(1);
+    mesh.flush();
+    vita2d_set_blend_mode_add(0);
+    // the tails, then the balls over them; the picture's tip points right and
+    // has to point at the bike
+    const bool tail = tex("SHOOT_PERSEGUIDOR_PLAYER") != nullptr, ball = tex("SHOOT_3_66e724") != nullptr;
+    for (int i = 0; tail && len > 1 && i < n; i++) {
+        const Drop &d = drops[i];
+        sprite("SHOOT_PERSEGUIDOR_PLAYER", (d.x + d.ix) / 2, (d.y + d.iy) / 2, len, half * 2, d.ang + 180,
+               RGBA8(255, 255, 255, alpha(255)));
+    }
+    for (int i = 0; i < n; i++) {
+        const Drop &d = drops[i];
+        if (ball) {
+            sprite("SHOOT_3_66e724", d.x, d.y, size, size, 0, RGBA8(255, 255, 255, alpha(255)), false, false);
+        } else {
+            vita2d_draw_fill_circle(d.x, d.y, rb, RGBA8(120, 252, 252, alpha(255)));
+        }
+        // the glow also lifts the drops themselves towards white
+        for (int k = 0; k < kSeg; k++) {
+            float a0 = k * 360.0f / kSeg * DEG, a1 = (k + 1) * 360.0f / kSeg * DEG;
+            mesh.tri(d.x, d.y, shine, d.x + std::cos(a0) * rb, d.y + std::sin(a0) * rb, shine, d.x + std::cos(a1) * rb,
+                     d.y + std::sin(a1) * rb, shine);
+        }
+        if (len > rb) {  // from the edge of the ball to the tip
+            float f = rb / len, w = half + (tip - half) * f;
+            float bx = d.x - d.dx * rb, by = d.y - d.dy * rb;
+            mesh.quad(bx - d.dy * w, by + d.dx * w, shine, d.ix, d.iy, shine_end, bx + d.dy * w, by - d.dx * w, shine, d.ix,
+                      d.iy, shine_end);
+        }
+    }
+    vita2d_set_blend_mode_add(1);
+    mesh.flush();
+    vita2d_set_blend_mode_add(0);
 }

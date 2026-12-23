@@ -121,6 +121,7 @@ private:
         int cloth_hit[6] = {};
         int ncloth = 0;
         int cone = -1;  // spread shot: the five beams are one BulletPlayer_FJ_Cone
+        int beam = 0;   // which of the five (0 left .. 4 right)
         // magnetic shot: enemies that entered its circle, and their pushes
         const void *seen[8] = {};
         int nseen = 0;
@@ -137,9 +138,9 @@ private:
         int nseen = 0;
         int cloth_hit[8] = {};
         int ncloth = 0;
-        float emit = 0;  // particle emission (40 per second)
-        // SHOOT_TRAIL_BALL: the last 0.5 s of the path
-        float trail_x[16] = {}, trail_y[16] = {}, trail_t[16] = {};
+        // the last 0.5 s of the path, newest first
+        static constexpr int kTrail = 40;
+        float trail_x[kTrail] = {}, trail_y[kTrail] = {}, trail_t[kTrail] = {};
         int ntrail = 0;
     };
     // Particles of the specials: the energy ball, the letters' trails, the
@@ -151,10 +152,10 @@ private:
         const char *sprite;
     };
     std::vector<Puff> puffs_;
-    // BulletPlayer_FJ_Cone: 5 beams; every garment it flies into takes one
-    // hit and costs a beam, the cone is gone without beams
+    // BulletPlayer_FJ_Cone: 5 beams (one bit each); every garment its box
+    // flies into takes one hit and costs the outermost right beam
     struct Cone {
-        int beams = 0;
+        unsigned beams = 0;
         int cloth_hit[6] = {};
         int ncloth = 0;
     };
@@ -380,7 +381,9 @@ private:
     // Damages the first open garment at the point; returns its id (pieces
     // 0.., groups 100000+) or -1. Ids in skip[0..nskip) are passed over.
     int hit_clothes(float wx, float wy, int skip = -1, int damage = 0);
-    int hit_clothes(float wx, float wy, const int *skip, int nskip, int damage);
+    // hw, hh: half size of the shot's box around wx, wy (0: only the point)
+    int hit_clothes(float wx, float wy, const int *skip, int nskip, int damage, float hw = 0, float hh = 0);
+    void draw_ball(const Ball &b, bool ghosts);
     void finish_results();
 
     float sx(float local_x) const;
