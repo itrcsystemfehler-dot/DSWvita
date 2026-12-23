@@ -50,6 +50,12 @@ public:
     int chosen_special() const { return special_; }
     bool one_hand() const { return one_hand_; }
     bool money() const { return money_; }  // bonus stage: the MONEY special (a bomb)
+    // The stage of the girl whose info, bike or special page is open (her
+    // stage can load in the background), -1 elsewhere.
+    int girl_in_focus() const;
+    // Requests the pictures of the start view, the girl selection and its
+    // pages, so that they are ready before they are opened.
+    void preload_pages();
 
 private:
     enum Screen { Main, QuitAsk, Options, Sounds, Controls, ResetAsk, Credits, Phone, Map, Info, OneHand, Bike, Special, GameMode, Launch, GalleryGrid };

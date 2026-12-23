@@ -56,6 +56,16 @@ public:
     // so a picture never shows up late.
     // keep: the picture stays loaded between stages (HUD)
     void request(const std::string &name, bool keep = false);
+    // Stage pictures loaded while the menu is still shown (a girl was chosen):
+    // they survive unload_level_textures(). While free memory is short they
+    // are dropped instead of loaded; the stage loads them itself later.
+    void prefetch(const std::string &name);
+    void drop_prefetch();  // another girl: the prefetched pictures go again
+    void end_prefetch();   // the stage started: they are normal pictures now
+    bool waiting_for(const std::string &name) const;  // requested, not loaded yet
+    // One log line: pictures loaded since the last call, time spent reading
+    // the files, decoding them and making textures, free memory.
+    void log_load_stats(const char *what);
     // Without waiting: the picture when it is loaded, otherwise it is
     // requested in the background and nullptr comes back for now.
     const Texture *texture_now(const std::string &name);
@@ -108,6 +118,13 @@ private:
     size_t done_bytes_ = 0;
     size_t inflight_bytes_ = 0;  // being decoded right now (all workers)
     std::set<std::string> pending_;  // requested, not yet in cache_ (main thread only)
+    std::set<std::string> pinned_;   // prefetched (main thread only)
+    std::set<std::string> discard_;  // being decoded but no longer wanted
+    void request_impl(const std::string &raw, bool keep, bool pin);
+    // load statistics: the workers add under lock_, the main thread reads
+    unsigned long long st_read_us_ = 0, st_decode_us_ = 0, st_upload_us_ = 0;
+    unsigned long long st_file_bytes_ = 0, st_pixel_bytes_ = 0;
+    int st_pictures_ = 0, st_dropped_ = 0;
     // two decoders: PNG reading is slow, and the card and the CPU work
     // better side by side (host: std::thread, Vita: kernel threads)
     static constexpr int kWorkers = 2;

@@ -192,6 +192,9 @@ public:
     // Pictures that are not loaded yet are read in the background and show
     // up a few frames later, instead of stopping the screen (menus).
     void set_async(bool on) { async_ = on; }
+    // async: pictures that were still loading when draw() wanted them
+    int missing() const { return missing_; }
+    void reset_missing() { missing_ = 0; }
 
     // Canvas position of a node's centre (world units) and the inverse for
     // a parent without rotation.
@@ -213,6 +216,7 @@ private:
 
     Assets &assets_;
     bool async_ = false;
+    int missing_ = 0;
     Json girls_;
     std::map<std::string, UiClip> clips_;
     std::map<std::string, UiController> ctrls_;
