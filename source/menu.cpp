@@ -147,10 +147,19 @@ int OriginalMenu::girl_in_focus() const {
 }
 
 void OriginalMenu::preload_pages() {
-    // the start view and the girl selection (world map, phone, info, bike and
-    // special pages); the gallery is left out (every girl, rarely opened)
-    int n = 0;
-    for (const std::string &p : {S, L}) n += ui_.preload(this->n(p, false), false);
+    // only the start view: the rest comes when the girl selection opens
+    // (loading everything at once made the start slow, v19 log)
+    int n = ui_.preload(this->n(S, false), false);
+    girl_pages_ = false;
+    log_printf("menu: %d start pictures requested", n);
+}
+
+void OriginalMenu::preload_girl_pages() {
+    // the world map, phone, info, bike and special pages; the gallery is left
+    // out (every girl, rarely opened)
+    if (girl_pages_) return;
+    girl_pages_ = true;
+    int n = ui_.preload(this->n(L, false), false);
     for (int i = 0; i < bikes::kCount; i++) {
         const bikes::Bike &bk = bikes::get(i);
         for (const auto *list : {&bk.idle, &bk.menu})
@@ -159,7 +168,7 @@ void OriginalMenu::preload_pages() {
     }
     for (int i = 0; i < bikes::kSpecials; i++) assets_.request(bikes::special(i).preview);
     for (const char *f : {"money_selected", "CORN_1", "CORN_2"}) assets_.request(f);
-    log_printf("menu: %d page pictures requested", n);
+    log_printf("menu: %d girl selection pictures requested", n);
 }
 
 UiNode *OriginalMenu::n(const std::string &path, bool required) {
@@ -241,6 +250,7 @@ void OriginalMenu::reset_launch() {
 void OriginalMenu::enter_girls(int stage_index) {
     reset_launch();
     preload_pages();  // the stage freed the menu's pictures
+    preload_girl_pages();
     if (from_gallery_) {
         from_gallery_ = false;
         go(GalleryGrid);
@@ -311,6 +321,7 @@ void OriginalMenu::go(Screen s) {
         return;
     }
     // girl selection
+    preload_girl_pages();
     if (UiNode *l = n(L)) {
         // the camera looks a bit above the panel's origin (phone and texts)
         float y = l->py + 2.0f;

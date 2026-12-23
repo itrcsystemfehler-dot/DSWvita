@@ -11,6 +11,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/io/fcntl.h>
 #endif
 
 #include <algorithm>
@@ -55,7 +56,31 @@ size_t free_memory() {
 constexpr size_t kPrefetchReserve = 32u * 1024 * 1024;
 
 // The whole file in one read (malloc), nullptr when it cannot be read.
+// On the Vita straight through sceIo: newlib's stdio asks the memory card
+// for a small block at a time, which made reading ten times slower than
+// decoding (v19 log: 14.7 MB in about 40 s).
 unsigned char *read_whole(const std::string &path, size_t &size) {
+    size = 0;
+#ifdef __vita__
+    SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
+    if (fd < 0) return nullptr;
+    SceOff n = sceIoLseek(fd, 0, SCE_SEEK_END);
+    sceIoLseek(fd, 0, SCE_SEEK_SET);
+    unsigned char *buf = n > 0 ? static_cast<unsigned char *>(std::malloc(static_cast<size_t>(n))) : nullptr;
+    size_t got = 0;
+    while (buf && got < static_cast<size_t>(n)) {
+        int r = sceIoRead(fd, buf + got, static_cast<SceSize>(std::min<size_t>(static_cast<size_t>(n) - got, 8u << 20)));
+        if (r <= 0) break;
+        got += static_cast<size_t>(r);
+    }
+    sceIoClose(fd);
+    if (buf && got != static_cast<size_t>(n)) {
+        std::free(buf);
+        buf = nullptr;
+    }
+    if (buf) size = static_cast<size_t>(n);
+    return buf;
+#else
     FILE *f = std::fopen(path.c_str(), "rb");
     if (!f) return nullptr;
     std::fseek(f, 0, SEEK_END);
@@ -67,24 +92,18 @@ unsigned char *read_whole(const std::string &path, size_t &size) {
         buf = nullptr;
     }
     std::fclose(f);
-    size = buf ? static_cast<size_t>(n) : 0;
+    if (buf) size = static_cast<size_t>(n);
     return buf;
+#endif
 }
 
-const TrimRow *find_trim(const std::string &name) {
-    const TrimRow *end = kTrims + sizeof(kTrims) / sizeof(kTrims[0]);
-    const TrimRow *it =
-        std::lower_bound(kTrims, end, name, [](const TrimRow &r, const std::string &n) { return n.compare(r.name) > 0; });
-    return it != end && name == it->name ? it : nullptr;
-}
-
-// RGBA pixels of a PNG (malloc), nullptr when it cannot be read.
-unsigned char *read_png(const std::string &path, unsigned &w, unsigned &h) {
+// RGBA pixels of PNG data in memory (malloc), nullptr when it cannot be read.
+unsigned char *decode_png(const unsigned char *file, size_t size, unsigned &w, unsigned &h) {
     png_image img;
     std::memset(&img, 0, sizeof img);
     img.version = PNG_IMAGE_VERSION;
     unsigned char *rgba = nullptr;
-    if (png_image_begin_read_from_file(&img, path.c_str())) {
+    if (file && png_image_begin_read_from_memory(&img, file, size)) {
         img.format = PNG_FORMAT_RGBA;
         w = img.width;
         h = img.height;
@@ -97,6 +116,14 @@ unsigned char *read_png(const std::string &path, unsigned &w, unsigned &h) {
     png_image_free(&img);
     return rgba;
 }
+
+const TrimRow *find_trim(const std::string &name) {
+    const TrimRow *end = kTrims + sizeof(kTrims) / sizeof(kTrims[0]);
+    const TrimRow *it =
+        std::lower_bound(kTrims, end, name, [](const TrimRow &r, const std::string &n) { return n.compare(r.name) > 0; });
+    return it != end && name == it->name ? it : nullptr;
+}
+
 }  // namespace
 
 void Texture::place(float &x, float &y, float &w, float &h, float rad) const {
@@ -212,7 +239,16 @@ const Texture *Assets::texture(const std::string &name) {
         failed_[name] = true;
         return nullptr;
     }
-    store(name, vita2d_load_PNG_file(path.c_str()));
+    // read in one piece like the loaders (one reader at a time)
+    Job j;
+    io_lock_.lock();
+    size_t size = 0;
+    unsigned char *file = read_whole(path, size);
+    io_lock_.unlock();
+    j.rgba = decode_png(file, size, j.w, j.h);
+    std::free(file);
+    store(name, j.rgba ? upload(j) : vita2d_load_PNG_file(path.c_str()));
+    std::free(j.rgba);
     it = cache_.find(name);
     return it != cache_.end() ? &it->second : nullptr;
 }
@@ -406,7 +442,9 @@ void Assets::worker() {
         // one read of the whole file, then decoding from memory (timed apart)
         unsigned long long t0 = now_us();
         size_t file_size = 0;
+        io_lock_.lock();  // one reader at a time: the card does not jump between files
         unsigned char *file = read_whole(j.path, file_size);
+        io_lock_.unlock();
         unsigned long long t1 = now_us(), wait_us = 0;
         if (file && png_image_begin_read_from_memory(&img, file, file_size)) {
             img.format = PNG_FORMAT_RGBA;
@@ -442,7 +480,15 @@ void Assets::worker() {
             unsigned w = 0, h = 0, mw = 0, mh = 0;
             unsigned char *made = nullptr;
             if (j.fx == 1) {
-                unsigned char *mask = j.mask.empty() ? nullptr : read_png(j.mask, mw, mh);
+                size_t msize = 0;
+                unsigned char *mfile = nullptr;
+                if (!j.mask.empty()) {
+                    io_lock_.lock();
+                    mfile = read_whole(j.mask, msize);
+                    io_lock_.unlock();
+                }
+                unsigned char *mask = decode_png(mfile, msize, mw, mh);
+                std::free(mfile);
                 if (mask || j.mask.empty()) made = fx::make_card(j.rgba, j.w, j.h, mask, mw, mh, j.col, w, h);
                 std::free(mask);
             } else {

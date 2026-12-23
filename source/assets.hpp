@@ -112,6 +112,7 @@ private:
         std::mutex m;  // host builds
     };
     QueueLock lock_;
+    QueueLock io_lock_;  // reading files: one thread at a time
     static void nap();  // 2 ms
     std::deque<Job> todo_;
     std::vector<Job> done_;
