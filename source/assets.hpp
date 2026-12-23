@@ -90,6 +90,9 @@ private:
     std::map<std::string, bool> failed_;
 
     std::string texture_path(const std::string &name);
+    std::set<std::string> extra_;  // files in gfx/extra
+    bool extra_listed_ = false;
+    void list_extra();
     std::string resolve(const std::string &raw) const;
     void store(const std::string &name, vita2d_texture *tex, int frames = 1);
     void worker();
@@ -123,7 +126,7 @@ private:
     std::set<std::string> discard_;  // being decoded but no longer wanted
     void request_impl(const std::string &raw, bool keep, bool pin);
     // load statistics: the workers add under lock_, the main thread reads
-    unsigned long long st_read_us_ = 0, st_decode_us_ = 0, st_upload_us_ = 0;
+    unsigned long long st_read_us_ = 0, st_open_us_ = 0, st_decode_us_ = 0, st_upload_us_ = 0;
     unsigned long long st_file_bytes_ = 0, st_pixel_bytes_ = 0;
     int st_pictures_ = 0, st_dropped_ = 0;
     // two decoders: PNG reading is slow, and the card and the CPU work

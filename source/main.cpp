@@ -914,6 +914,9 @@ void App::draw_menu() {
 
 void App::update_original_menu(float dt) {
     OriginalMenu::Action a = menu_->update(dt, in_);
+    // once the start view is complete and the loaders are idle, the girl
+    // selection loads in the background (before Start is pressed)
+    if (menu_stats_ && !assets_.busy()) menu_->preload_girl_pages();
     // a girl's info, bike or special page is open: her stage loads already
     int want = a == OriginalMenu::None ? menu_->girl_in_focus() : prefetched_;
     if (want != prefetched_) {
