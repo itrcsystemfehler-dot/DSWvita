@@ -257,9 +257,11 @@ void RailGame::start(const StageDef *stage, int difficulty, bool gallery, const 
     waifu_t_ = -1;
     waifu_cleared_ = waifu_ring_ = false;
     bomb_hearts_ = false;
-    // the original swaps the bomb for the money rain only for Gisele (3) and
-    // Arouse-chan (10); Shannon keeps the normal bomb
-    money_ = opts_.money && (stage->index == 3 || stage->index == 10);
+    // The bonus girls (3 Gisele, 6 Shannon, 10 Arouse-chan) have the special
+    // MONEY and shoot notes. The original's PlayerSpecial.SpecialBomb leaves
+    // out Shannon and shows the plain bomb there although the menu and the
+    // HUD say MONEY; the port rains money for all three.
+    money_ = opts_.money;
     money_t_ = -1;
     money_emit_ = 0;
     puffs_.clear();
@@ -431,7 +433,6 @@ void RailGame::preload() {
         if (!s.empty() && seen.insert(s).second) names.push_back(s);
     };
     add("SHOOT_3_66e724");  // the bomb's ring
-    add("SHOOT_PERSEGUIDOR_PLAYER");  // the tails of its drops
     for (const char *s : {"ASSISTANT_1", "ASSISTANT_2", "ASSISTANT_3", "ASSISTANT_4", "MISSILE_SHOT_31e93d", "SHOOT_9"})
         add(s);
     for (const GameData::Assistant &a : data_.assistants) {
@@ -3169,16 +3170,33 @@ void RailGame::draw_bomb() {
         }
         return;
     }
-    // Each drop: a round cyan ball outside and behind it, towards the bike, its
-    // TrailRenderer (0.45 wide, Shoot_Player_Mat_Trail: the picture of the main
-    // shot, cyan to green) down to where the ball was a moment ago. Length and
-    // glow are taken from a screenshot of the original.
+    // Each drop: a round cyan ball outside and behind it, towards the bike, a
+    // slim tail down to where the ball was a moment ago, cyan to green, ending
+    // in a point. All widths grow with the ring: the balls are 0.26 r apart, so
+    // with these numbers there is always a gap between two tails and the ring
+    // never closes to a solid disc while it is small.
     const float inner = bomb_radius_at(bomb_t_ - 0.18f);
-    const float len = (r - inner) * PX, half = 0.235f * PX, tip = 0.05f * PX, halo = 0.26f * PX, rb = size / 2;
-    auto alpha = [&](int c) { return static_cast<int>(c * a); };
+    const float len = (r - inner) * PX, rb = size / 2;
+    const float half = std::min(0.17f, 0.05f * r) * PX;       // at the ball
+    const float halo = std::min(0.15f, 0.04f * r) * PX;       // glow beside the tail
+    const float ball_halo = std::min(0.26f, 0.07f * r) * PX;  // glow around the ball
+    auto alpha = [&](float c) { return static_cast<int>(c * a); };
     const unsigned ball_in = RGBA8(110, 255, 240, alpha(190)), ball_out = RGBA8(110, 255, 240, 0);
-    const unsigned tail_in = RGBA8(120, 245, 200, alpha(175)), tip_in = RGBA8(120, 245, 200, alpha(60)), tail_out = RGBA8(120, 245, 200, 0);
-    const unsigned shine = RGBA8(255, 40, 60, alpha(120)), shine_end = RGBA8(255, 40, 60, 0);
+    const unsigned shine = RGBA8(255, 40, 60, alpha(120));
+    // the tail in five pieces, f = 0 at the ball, 1 at the tip
+    constexpr int kTail = 5;
+    float tail_w[kTail + 1], tail_g[kTail + 1];
+    unsigned tail_c[kTail + 1], glow_in[kTail + 1], glow_out[kTail + 1];
+    for (int k = 0; k <= kTail; k++) {
+        const float f = static_cast<float>(k) / kTail;
+        tail_w[k] = half * (1 - f);
+        tail_g[k] = tail_w[k] + halo * (1 - 0.7f * f);
+        const int cr = static_cast<int>(125 - 65 * f), cg = static_cast<int>(252 - 7 * f);
+        const int cb = static_cast<int>(250 - 140 * std::min(1.0f, 1.5f * f));
+        tail_c[k] = RGBA8(cr, cg, cb, alpha(255 * (1 - f * f * f)));
+        glow_in[k] = RGBA8(cr, cg, cb, alpha(110 * (1 - f)));
+        glow_out[k] = RGBA8(cr, cg, cb, 0);
+    }
     struct Drop {
         float x, y, ix, iy, dx, dy, ang;
     };
@@ -3193,7 +3211,7 @@ void RailGame::draw_bomb() {
         d.y = sy(bomb_y_) + d.dy * r * PX;
         d.ix = d.x - d.dx * len;
         d.iy = d.y - d.dy * len;
-        const float m = rb + halo;
+        const float m = rb + ball_halo;
         if (std::max(d.x, d.ix) < -m || std::min(d.x, d.ix) > SCREEN_W + m || std::max(d.y, d.iy) < -m ||
             std::min(d.y, d.iy) > SCREEN_H + m)
             continue;
@@ -3206,27 +3224,37 @@ void RailGame::draw_bomb() {
         for (int k = 0; k < kSeg; k++) {
             float a0 = k * 360.0f / kSeg * DEG, a1 = (k + 1) * 360.0f / kSeg * DEG;
             float c0 = std::cos(a0), s0 = std::sin(a0), c1 = std::cos(a1), s1 = std::sin(a1);
-            mesh.quad(d.x + c0 * rb, d.y + s0 * rb, ball_in, d.x + c1 * rb, d.y + s1 * rb, ball_in, d.x + c0 * (rb + halo),
-                      d.y + s0 * (rb + halo), ball_out, d.x + c1 * (rb + halo), d.y + s1 * (rb + halo), ball_out);
+            mesh.quad(d.x + c0 * rb, d.y + s0 * rb, ball_in, d.x + c1 * rb, d.y + s1 * rb, ball_in, d.x + c0 * (rb + ball_halo),
+                      d.y + s0 * (rb + ball_halo), ball_out, d.x + c1 * (rb + ball_halo), d.y + s1 * (rb + ball_halo), ball_out);
         }
         for (float side : {-1.0f, 1.0f}) {
             float nx = -d.dy * side, ny = d.dx * side;
-            mesh.quad(d.x + nx * half, d.y + ny * half, tail_in, d.ix + nx * tip, d.iy + ny * tip, tip_in,
-                      d.x + nx * (half + halo), d.y + ny * (half + halo), tail_out, d.ix + nx * (tip + halo),
-                      d.iy + ny * (tip + halo), tail_out);
+            for (int k = 0; k < kTail; k++) {
+                float p0 = len * k / kTail, p1 = len * (k + 1) / kTail;
+                float x0 = d.x - d.dx * p0, y0 = d.y - d.dy * p0, x1 = d.x - d.dx * p1, y1 = d.y - d.dy * p1;
+                mesh.quad(x0 + nx * tail_w[k], y0 + ny * tail_w[k], glow_in[k], x1 + nx * tail_w[k + 1], y1 + ny * tail_w[k + 1],
+                          glow_in[k + 1], x0 + nx * tail_g[k], y0 + ny * tail_g[k], glow_out[k], x1 + nx * tail_g[k + 1],
+                          y1 + ny * tail_g[k + 1], glow_out[k + 1]);
+            }
         }
     }
     vita2d_set_blend_mode_add(1);
     mesh.flush();
     vita2d_set_blend_mode_add(0);
-    // the tails, then the balls over them; the picture's tip points right and
-    // has to point at the bike
-    const bool tail = tex("SHOOT_PERSEGUIDOR_PLAYER") != nullptr, ball = tex("SHOOT_3_66e724") != nullptr;
-    for (int i = 0; tail && len > 1 && i < n; i++) {
+    // the tails, then the balls over them
+    const bool ball = tex("SHOOT_3_66e724") != nullptr;
+    for (int i = 0; len > 1 && i < n; i++) {
         const Drop &d = drops[i];
-        sprite("SHOOT_PERSEGUIDOR_PLAYER", (d.x + d.ix) / 2, (d.y + d.iy) / 2, len, half * 2, d.ang + 180,
-               RGBA8(255, 255, 255, alpha(255)));
+        for (int k = 0; k < kTail; k++) {
+            float p0 = len * k / kTail, p1 = len * (k + 1) / kTail;
+            float x0 = d.x - d.dx * p0, y0 = d.y - d.dy * p0, x1 = d.x - d.dx * p1, y1 = d.y - d.dy * p1;
+            float nx = -d.dy, ny = d.dx;
+            mesh.quad(x0 + nx * tail_w[k], y0 + ny * tail_w[k], tail_c[k], x1 + nx * tail_w[k + 1], y1 + ny * tail_w[k + 1],
+                      tail_c[k + 1], x0 - nx * tail_w[k], y0 - ny * tail_w[k], tail_c[k], x1 - nx * tail_w[k + 1],
+                      y1 - ny * tail_w[k + 1], tail_c[k + 1]);
+        }
     }
+    mesh.flush();
     for (int i = 0; i < n; i++) {
         const Drop &d = drops[i];
         if (ball) {
@@ -3234,17 +3262,11 @@ void RailGame::draw_bomb() {
         } else {
             vita2d_draw_fill_circle(d.x, d.y, rb, RGBA8(120, 252, 252, alpha(255)));
         }
-        // the glow also lifts the drops themselves towards white
+        // the glow also lifts the balls themselves towards white
         for (int k = 0; k < kSeg; k++) {
             float a0 = k * 360.0f / kSeg * DEG, a1 = (k + 1) * 360.0f / kSeg * DEG;
             mesh.tri(d.x, d.y, shine, d.x + std::cos(a0) * rb, d.y + std::sin(a0) * rb, shine, d.x + std::cos(a1) * rb,
                      d.y + std::sin(a1) * rb, shine);
-        }
-        if (len > rb) {  // from the edge of the ball to the tip
-            float f = rb / len, w = half + (tip - half) * f;
-            float bx = d.x - d.dx * rb, by = d.y - d.dy * rb;
-            mesh.quad(bx - d.dy * w, by + d.dx * w, shine, d.ix, d.iy, shine_end, bx + d.dy * w, by - d.dx * w, shine, d.ix,
-                      d.iy, shine_end);
         }
     }
     vita2d_set_blend_mode_add(1);
