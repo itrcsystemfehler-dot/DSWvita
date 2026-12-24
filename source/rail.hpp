@@ -172,7 +172,7 @@ private:
     void draw_special_bar();
     bool waifu_cleared_ = false, waifu_ring_ = false;
     bool bomb_hearts_ = false;
-    // PlayerSpecialSummerSale: the bomb of the bonus girls 3 and 10 (money
+    // PlayerSpecialSummerSale: the bomb of the bonus girls 3, 6 and 10 (money
     // rain over the whole screen, 1.5 s)
     bool money_ = false;
     float money_t_ = -1;
