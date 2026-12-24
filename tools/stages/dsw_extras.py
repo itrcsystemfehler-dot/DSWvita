@@ -43,15 +43,11 @@ def find_textures(assets):
 
 
 def splash(src, dest):
-    from PIL import Image, ImageFilter
+    from PIL import Image, ImageEnhance, ImageFilter
     with Image.open(src) as im:
         img = im.convert("RGB")
-    w, h = SCREEN
-    s = max(w / img.width, h / img.height)  # fill the screen, cut the rest
-    img = img.resize((round(img.width * s), round(img.height * s)), Image.LANCZOS)
-    x, y = (img.width - w) // 2, (img.height - h) // 2
-    img = img.crop((x, y, x + w, y + h)).filter(ImageFilter.GaussianBlur(SPLASH_BLUR))
-    img.point(lambda v: round(v * SPLASH_LIGHT)).save(dest)
+    img = img.resize(SCREEN, Image.LANCZOS).filter(ImageFilter.GaussianBlur(SPLASH_BLUR))
+    ImageEnhance.Brightness(img).enhance(SPLASH_LIGHT).save(dest)
 
 
 def main(argv=None):
