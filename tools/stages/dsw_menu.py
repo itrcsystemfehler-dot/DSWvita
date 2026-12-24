@@ -8,7 +8,9 @@ into the stages folder made by dsw_stages.py:
   start.json    the first screen of MainGame_Start: language select, 18+
                 disclaimer and the intro, in the same node format
   hud.json      the in-game HUD of the first stage (score, stars, special
-                bar, clothes, lives, "skip intro?"), in the same node format
+                bar, clothes, lives, "skip intro?"), the pause menu and the
+                READY?/GO! transition, in the same node format
+  warning.json  the boss warning, in the same node format
   sprites.json  the menu's sprite keys are added, so that
                 dsw_ripper_assets.py --sprites exports them too
   ../fonts/     the .ttf/.otf fonts the menu uses, copied from the export
@@ -696,18 +698,20 @@ def find_named(nodes, name):
     return None
 
 
-def write_hud(export, idx, anims, names, out):
-    """The HUD, the pause menu and the READY?/GO! transition of the first stage -> hud.json. Every stage
-    scene has the same HUD below Canvas/Objects_Moving/Objects_MovingGroup;
-    the engine fills in score, stars, special bar, clothes and lives."""
-    p = None
+def first_stage(export):
     for dp, dn, fn in os.walk(os.path.join(export, "Assets")):
-        for f in fn:
+        for f in sorted(fn):
             if f.startswith("MainGame_0_") and f.endswith(".unity"):
-                p = os.path.join(dp, f)
-                break
-        if p:
-            break
+                return os.path.join(dp, f)
+    return None
+
+
+def write_hud(export, idx, anims, names, out):
+    """Parts of the first stage that every stage scene has in the same form:
+    hud.json      the HUD, the pause menu and the READY?/GO! transition; the
+                  engine fills in score, stars, special bar, clothes and lives
+    warning.json  the boss warning"""
+    p = first_stage(export)
     if not p:
         print("hud: MainGame_0_*.unity not found", file=sys.stderr)
         return
@@ -715,19 +719,26 @@ def write_hud(export, idx, anims, names, out):
     dm = Dumper(s, anims, names)
     roots = sorted(s.roots(), key=lambda t: s.order.index(t) if t in s.order else 0)
     tree = [dm.node(t, None) for t in roots]
-    hud = {"format": 1, "scene": os.path.basename(p), "nodes": {},
-           "animators": {v["name"]: v for v in dm.controllers.values()}}
     base = "Canvas/Objects_Moving/Objects_MovingGroup/"
     # the pause menu sits in Canvas/Objects_Moving/Events
-    paths = {"HUD": base + "HUD", "BtnSkipIntro": base + "BtnSkipIntro",
-             "Pause_Main": "Canvas/Objects_Moving/Events/Pause_Main",
-             "Transition_Main": "Canvas/Objects_Moving/Events/Transition_Main"}
-    for name, path in paths.items():
-        node = find_node(tree, path) or find_named(tree, name)
+    write_parts(os.path.join(out, "hud.json"), os.path.basename(p), tree, dm, anims,
+                {"HUD": base + "HUD", "BtnSkipIntro": base + "BtnSkipIntro",
+                 "Pause_Main": "Canvas/Objects_Moving/Events/Pause_Main",
+                 "Transition_Main": "Canvas/Objects_Moving/Events/Transition_Main"})
+    write_parts(os.path.join(out, "warning.json"), os.path.basename(p), tree, dm, anims,
+                {"WarningBoss_Main": base + "WarningBoss_Main"})
+
+
+def write_parts(path, scene, tree, dm, anims, paths):
+    """the named subtrees of a scene with the animators and clips they use"""
+    part = {"format": 1, "scene": scene, "nodes": {}, "animators": {}, "clips": {}}
+    what = os.path.basename(path)
+    for name, where in paths.items():
+        node = find_node(tree, where) or find_named(tree, name)
         if node is None:
-            print("hud: %s not found" % name, file=sys.stderr)
+            print("%s: %s not found" % (what, name), file=sys.stderr)
             continue
-        hud["nodes"][name] = compact(node)
+        part["nodes"][name] = compact(node)
     ctrls = set()
 
     def anims_of(n):
@@ -735,14 +746,13 @@ def write_hud(export, idx, anims, names, out):
             ctrls.add(n["anim"])
         for c in n.get("ch", []):
             anims_of(c)
-    for n in hud["nodes"].values():
+    for n in part["nodes"].values():
         anims_of(n)
-    hud["animators"] = {k: v for k, v in hud["animators"].items() if k in ctrls}
-    used = {c for a in hud["animators"].values() for st in (a.get("states") or {}).values()
+    part["animators"] = {v["name"]: v for v in dm.controllers.values() if v["name"] in ctrls}
+    used = {c for a in part["animators"].values() for st in (a.get("states") or {}).values()
             for c in st.get("clips") or []}
-    hud["clips"] = {k: v for k, v in anims.clips.items() if k in used}
-    size = d.dump_json(os.path.join(out, "hud.json"), hud)
-    print("hud.json: %d bytes" % size)
+    part["clips"] = {k: v for k, v in anims.clips.items() if k in used}
+    print("%s: %d bytes" % (what, d.dump_json(path, part)))
 
 
 def main():

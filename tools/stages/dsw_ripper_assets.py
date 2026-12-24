@@ -20,6 +20,9 @@ import re
 import sys
 from collections import Counter
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dsw_stages import load_key_table  # noqa: E402
+
 DATA_FORMAT_VERSION = 1  # must match source/common.hpp
 MUSIC_MIN_SECONDS = 20.0
 VITA_TEXTURE_LIMIT = 4096
@@ -82,6 +85,7 @@ class Writer:
         self.stats = Counter()
         self.lines = []
         self.reserved = set()        # lower-case keys owned by sprites.json
+        self.hashes = {}             # key -> pixel hash of the picture before shrinking
         self.reserved_assets = set()  # asset paths (relative to Assets) already exported via sprites.json
         for sub in ("gfx", "sfx", "music"):
             os.makedirs(os.path.join(out, sub), exist_ok=True)
@@ -104,6 +108,7 @@ class Writer:
             self.stats["images skipped (empty)"] += 1
             return
         img = img.convert("RGBA")
+        self.hashes[key] = pixel_hash(img)
         ow, oh = img.size
         if max(img.size) > self.max_size:
             s = self.max_size / max(img.size)
@@ -144,6 +149,16 @@ def crop_sprite(atlas, rd, full_w, full_h):
     return canvas, s
 
 
+def pixel_hash(img):
+    """fingerprint of the visible pixels (what lies under alpha 0 may differ
+    between AssetRipper versions)"""
+    import hashlib
+    img = img.convert("RGBA")
+    clear = img.getchannel("A").point(lambda a: 255 if a == 0 else 0)
+    img.paste((0, 0, 0, 0), mask=clear)
+    return hashlib.sha1(b"%dx%d:" % img.size + img.tobytes()).hexdigest()[:16]
+
+
 def export_sprites_json(assets, path, w):
     """Export every key of dsw_stages.py's sprites.json under exactly that key,
     cut from exactly that texture and rect.  These keys are reserved: the
@@ -153,7 +168,7 @@ def export_sprites_json(assets, path, w):
     with open(path, encoding="utf-8") as fh:
         table = json.load(fh)
     table = table.get("sprites", table)
-    w.reserved = {k.lower() for k in table}
+    w.reserved |= {k.lower() for k in table}
     cache = {}
     for key in sorted(table):
         e = table[key]
@@ -276,6 +291,29 @@ def export_images(assets, guid, w):
         w.image(w.unique(key, w.textures), img, os.path.relpath(p, assets))
 
 
+def apply_names(w, table):
+    """Give pictures that share a name with others the keys the engine knows
+    ("NAME_2" depends on the order in which an export is read). Only the
+    manifest changes: a key may point to a file of another name."""
+    by_hash = {}
+    for k in sorted(w.hashes):
+        by_hash.setdefault(w.hashes[k], k)
+    old, old_scale = dict(w.textures), dict(w.scale)
+    for key, px in sorted(table.items()):
+        if w.hashes.get(key) == px:
+            continue
+        src = by_hash.get(px)
+        if src is None:
+            w.stats["known pictures not found in this export"] += 1
+            print("keys: no picture for %s" % key, file=sys.stderr)
+            continue
+        w.textures[key] = old[src]
+        w.scale.pop(key, None)
+        if src in old_scale:
+            w.scale[key] = old_scale[src]
+        w.stats["pictures renamed for the engine"] += 1
+
+
 def export_audio(assets, guid, w):
     import numpy as np
     import soundfile as sf
@@ -331,6 +369,7 @@ def main(argv=None):
         export_sprites_json(assets, a.sprites, w)
     print("images ...", flush=True)
     export_images(assets, guid, w)
+    apply_names(w, load_key_table().get("others", {}))
     if not a.no_audio:
         print("audio ...", flush=True)
         export_audio(assets, guid, w)
