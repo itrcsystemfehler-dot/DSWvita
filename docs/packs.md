@@ -2,7 +2,8 @@
 
 `ux0:data/DeepSpaceWaifu/packs/` holds `index.dswi` and 23 `*.dswp` files:
 `common`, `menu`, `stage_01` to `stage_20` and `rest`. Every picture is stored
-once, 2695 in all. The packs are game data and do not belong in the repo.
+once. `tools/stages/dsw_packs.py` makes them, as the last step of the extractor.
+The packs are game data and do not belong in the repo.
 All numbers are little endian. Reader: `source/pack.hpp`, `source/pack.cpp`.
 
 ## index.dswi
@@ -55,15 +56,4 @@ the packs stay as they are.
   slower and with today's memory use, for comparing when a picture looks wrong.
 * **A PNG replaced later in gfx/ or gfx/extra/ has no effect** while a pack has a
   picture of that name. An update has to bring new packs, or leave them out.
-
-## Not tested
-
-The code under `#ifdef __vita__` has never been compiled or run:
-`Assets::upload_blocks` and the sceIo part of pack.cpp. Points to check first:
-
-1. `upload_blocks` takes memory with `vita2d_create_empty_texture_format` and sets
-   `gxm_tex` up anew with `sceGxmTextureInitSwizzledArbitrary` (mip count 0, as
-   vitaGL does). A refusal is logged and falls back to RGBA; wrong looking
-   pictures are not noticed by the code.
-2. Colour order (`UBC1_1BGR`, `UBC3_ABGR`) and pictures whose sides are no power of two.
-3. vita2d rounds each texture up to 256 KB of video memory.
+* Several names may point to the same data in a pack.

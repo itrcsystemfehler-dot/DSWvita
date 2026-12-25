@@ -10,7 +10,7 @@ Reads (never writes) the export.  Writes into --out:
   anims.json      AnimationClips used by enemy Animators of the converted stages
   game.json       global data (player, bullets, HUD, sounds, difficulty ...)
 
-Standard library only, Python 3.10+.  Contains a small parser for the subset
+Python 3.10+, Pillow (to recognise pictures that share a name).  Contains a small parser for the subset
 of YAML that Unity/AssetRipper writes.
 
 Coordinates: canvas units of the stage's world-space Canvas ("Canvas", render
@@ -24,7 +24,8 @@ divides by the canvas scale.
 Sprites: every reference is written as a key that is unique over the whole
 export: safe_name(m_Name) for the first sprite of that name (Sprite .asset files
 sorted by path, then image files), safe_name + "_" + GUID prefix for further
-sprites with the same name.  Each file has a "sprite_names" map key -> raw m_Name.
+sprites with the same name.  dsw_keys.json keeps those keys the same for every
+export (see Index._build_keys).  Each file has a "sprite_names" map key -> raw m_Name.
 sprites.json maps every key used to the texture file (relative to
 ExportedProject/Assets), the crop rect in its pixels (bottom-left origin),
 rotation, pivot, border, ppu and the raw m_RD / m_AtlasRD fields.
@@ -305,6 +306,15 @@ def _strip_guid(rd):
     return {k: v for k, v in rd.items() if k != "texture_guid"}
 
 
+def load_key_table():
+    """dsw_keys.json, or {} if it is not there (keys then follow the export)"""
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dsw_keys.json")
+    if not os.path.isfile(p):
+        return {}
+    with open(p, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
 class Index:
     def __init__(self, export):
         self.export = export
@@ -328,12 +338,46 @@ class Index:
         self._assets = {}
         self.used_sprites = {}
         self._keys = None
+        self._images = {}
 
     # -- unique, deterministic keys over the whole export --------------------
     def _build_keys(self):
         """safe_name(name) for the first sprite/texture of that name (sorted by
         path: Sprite .asset files first, then image files), safe_name + '_' +
-        guid prefix for every further one with the same name."""
+        guid prefix for every further one with the same name.
+
+        AssetRipper makes new random GUIDs for every export, but the engine
+        knows some of these keys by name. dsw_keys.json (next to this file)
+        holds the keys of the export the engine was written for, with a
+        fingerprint of each picture, so that every export gets the same keys."""
+        groups, order = {}, []
+        for _, rel, g, nm in self.key_candidates():
+            k = safe_name(nm) or "sprite"
+            if k not in groups:
+                groups[k] = []
+                order.append(k)
+            groups[k].append(g)
+        known = load_key_table().get("sprites", {})
+        keys, taken = {}, {e[0] for v in known.values() for e in v}
+        for k in order:
+            todo = groups[k]
+            if k in known:
+                todo = self._known_keys(todo, known[k], keys)
+                if todo:
+                    print("keys: %d new picture(s) named %s" % (len(todo), k), file=sys.stderr)
+            for g in todo:
+                x = k
+                if x in taken:
+                    n = 6
+                    while ("%s_%s" % (k, g[:n])) in taken:
+                        n += 2
+                    x = "%s_%s" % (k, g[:n])
+                taken.add(x)
+                keys[g] = x
+        self._keys = keys
+
+    def key_candidates(self):
+        """(0 sprite | 1 image file, path below Assets, guid, name), sorted"""
         cands = []
         for g, p in self.guid.items():
             ext = os.path.splitext(p)[1].lower()
@@ -352,17 +396,57 @@ class Index:
             elif ext in IMAGE_EXT:
                 cands.append((1, rel, g, os.path.splitext(os.path.basename(p))[0]))
         cands.sort()
-        keys, taken = {}, set()
-        for _, rel, g, nm in cands:
-            k = safe_name(nm) or "sprite"
-            if k in taken:
-                n = 6
-                while ("%s_%s" % (k, g[:n])) in taken:
-                    n += 2
-                k = "%s_%s" % (k, g[:n])
-            taken.add(k)
-            keys[g] = k
-        self._keys = keys
+        return cands
+
+    def _known_keys(self, guids, table, keys):
+        """Give the pictures of one name their keys from the table: same pixels
+        and geometry first, then same pixels, then same geometry. Returns the
+        guids that are not in the table."""
+        prints = {g: self.fingerprint(g) for g in guids}
+        free, todo = list(table), list(guids)
+        for same in (lambda e, f: e[1] == f[0] and e[2] == f[1], lambda e, f: e[1] == f[0],
+                     lambda e, f: e[2] == f[1]):
+            rest = []
+            for g in todo:
+                e = next((e for e in free if prints[g][0] and same(e, prints[g])), None)
+                if e is None:
+                    rest.append(g)
+                    continue
+                keys[g] = e[0]
+                free.remove(e)
+            todo = rest
+        return todo
+
+    def fingerprint(self, guid):
+        """[hash of the visible pixels, geometry] of a sprite or an image file;
+        neither depends on GUIDs or file names. Needs Pillow."""
+        from dsw_ripper_assets import crop_sprite, pixel_hash
+        s = self._sprite_info(guid)
+        if not s:
+            return [None, None]
+        if s["kind"] == "texture":
+            img = self._image(self.guid[guid])
+            return [pixel_hash(img), "%dx%d" % img.size]
+        use = s["atlas_rd"] or s["rd"] or {}
+        rect = use.get("textureRect")
+        tex = self.guid.get(use.get("texture_guid"))
+        geo = ",".join("%.1f" % v for v in (rect or []) + (s["rect"] or []) + [s["ppu"] or 0])
+        if not rect or not tex or not os.path.isfile(tex):
+            return [None, geo]
+        rd = {"rect": rect, "offset": use.get("textureRectOffset") or [0.0, 0.0],
+              "settings": use.get("settingsRaw", 0)}
+        full = s["rect"] or [0, 0, rect[2], rect[3]]
+        return [pixel_hash(crop_sprite(self._image(tex), rd, full[2], full[3])[0]), geo]
+
+    def _image(self, path):
+        from PIL import Image
+        Image.MAX_IMAGE_PIXELS = None
+        if path not in self._images:
+            if len(self._images) > 6:
+                self._images.clear()
+            with Image.open(path) as im:
+                self._images[path] = im.convert("RGBA")
+        return self._images[path]
 
     def key_of(self, guid):
         if self._keys is None:
@@ -387,8 +471,15 @@ class Index:
         if not isinstance(ref, dict) or not ref.get("guid"):
             return None
         g = ref["guid"]
-        if g in self._sprites:
-            return self._sprites[g]
+        if g not in self._sprites:
+            info = self._sprite_info(g)
+            if info:
+                info["key"] = self.key_of(g)
+                info["guid"] = g
+            self._sprites[g] = info
+        return self._sprites[g]
+
+    def _sprite_info(self, g):
         p = self.guid.get(g)
         info = None
         if p and p.endswith(".asset"):
@@ -421,10 +512,6 @@ class Index:
         elif p and os.path.splitext(p)[1].lower() in IMAGE_EXT:
             info = {"name": self.name_of(g), "texture": self.name_of(g), "rect": None, "ppu": None, "pivot": None,
                     "border": None, "kind": "texture", "file": self.rel(g)}
-        if info:
-            info["key"] = self.key_of(g)
-            info["guid"] = g
-        self._sprites[g] = info
         return info
 
     def sprite_key(self, ref, names=None):
