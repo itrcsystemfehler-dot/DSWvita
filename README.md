@@ -15,7 +15,8 @@ The project uses a custom native engine written in C++ and vita2d to recreate th
 - PS Vita or PS TV with HENkaku/Ensō and VitaShell.
 - Windows PC version of Deep Space Waifu (Steam or another store).
 - Windows, Linux, or macOS.
-- Python 3.10–3.13 recommended.
+- Python 3.10 or newer.
+- Free disk space on the PC of about four times the size of the game.
 
 ## Installation
 
@@ -42,15 +43,17 @@ Run the extractor on your PC:
 ./extract.sh "/path/to/Deep Space Waifu"
 ```
 
-The extracted files will be placed in:
+One run prepares everything the VPK needs: stages, menus, HUD, pictures, sounds, music, fonts and the picture packs. The finished files will be placed in:
 
 ```text
 out/ux0/data/DeepSpaceWaifu/
 ```
 
-Extraction can take some time because the game contains over 500,000 Unity objects.
+The extractor opens the game with [AssetRipper](https://github.com/AssetRipper/AssetRipper) and downloads version 2.0.0 of it the first time. If you already have an AssetRipper export of the game, drag its `ExportedProject` folder onto `Extract.bat` instead of the game folder.
 
-If individual assets cannot be extracted, the process will continue and record the errors in `out/extract-log.txt`.
+At the end it checks that nothing is missing. If something is, it stops with a list; the same messages are in `out/extract-log.txt`. A finished older result in `out` stays until the new one is complete.
+
+The `work` folder holds AssetRipper and its export. You can delete it afterwards. On Linux and macOS the packs hold PNG pictures, which load slower and need more memory on the Vita than the DXT pictures made on Windows.
 
 ### 3. Copy Files to Your Vita
 
@@ -73,6 +76,8 @@ Make sure the following file exists:
 ```text
 ux0:data/DeepSpaceWaifu/manifest.json
 ```
+
+If you already have older data on the Vita, delete the folders `gfx`, `packs` and `stages` in `ux0:data/DeepSpaceWaifu/` first. Keep `save.json`, it holds your progress.
 
 **Important:** Do not copy the `DeepSpaceWaifu` folder into an existing `DeepSpaceWaifu` folder. This creates an incorrect directory structure.
 
@@ -118,8 +123,6 @@ Check that the folder has not accidentally been copied one level too deep.
 **Python errors**
 
 Delete the `.venv` folder next to `Extract.bat` and run it again.
-
-Python 3.13 is recommended if you encounter problems with newer Python versions.
 
 **Missing graphics or sounds**
 

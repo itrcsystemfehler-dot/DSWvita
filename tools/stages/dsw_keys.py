@@ -75,9 +75,15 @@ def main():
     print("%d further keys (%d differ from a plain run)" % (len(others), sum(w.hashes.get(k) != v for k, v in others.items())))
     if lost:
         print("%d pictures of the reference are not in the export: %s" % (len(lost), " ".join(lost)))
-    with open(a.out, "w", encoding="utf-8") as fh:
-        json.dump({"note": "made by dsw_keys.py. sprites: name -> [key, pixel hash, rectangle]; others: key -> pixel hash",
-                   "sprites": sprites, "others": others}, fh, indent=0, sort_keys=True)
+    def js(v):
+        return json.dumps(v, separators=(",", ":"))
+    note = "made by dsw_keys.py. sprites: name -> [key, pixel hash, rectangle]; others: key -> pixel hash"
+    with open(a.out, "w", encoding="utf-8", newline="\n") as fh:  # one name per line, for readable diffs
+        fh.write('{"note":%s' % js(note))
+        for part, table in (("others", others), ("sprites", sprites)):
+            rows = ",\n".join("%s:%s" % (js(k), js(v)) for k, v in sorted(table.items()))
+            fh.write(',\n"%s":{\n%s\n}' % (part, rows))
+        fh.write("}\n")
     print(a.out, os.path.getsize(a.out), "bytes")
 
 

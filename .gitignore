@@ -140,6 +140,8 @@ crashlytics-build.properties
 # Deep Space Waifu Vita
 /build*/
 out/
+/tools/extractor/work/
+/work/
 .venv/
 __pycache__/
 *.vpk

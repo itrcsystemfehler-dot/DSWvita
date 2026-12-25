@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Deep Space Waifu Vita - data extractor.
+"""Deep Space Waifu Vita - the first extractor (needs "pip install UnityPy").
+
+Players use tools/stages/dsw_build.py (Extract.bat), which makes the data of
+the original stages. This one only knows single pictures and sounds; its
+functions still find the game folder for dsw_build.py and write the demo data.
 
 Reads YOUR OWN copy of the PC game (Windows build, Steam or other shop) and
 writes the folder that goes onto the Vita memory card:

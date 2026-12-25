@@ -1,13 +1,14 @@
 @echo off
 setlocal enabledelayedexpansion
 rem Deep Space Waifu Vita - extractor for Windows.
-rem Double-click to search Steam automatically, or drag the game folder onto this file.
+rem Double-click to search Steam automatically, or drag the game folder (or the
+rem "ExportedProject" folder of an AssetRipper export) onto this file.
 cd /d "%~dp0"
+set SCRIPT=dsw_build.py
+if not exist %SCRIPT% set SCRIPT=..\stages\dsw_build.py
 
-rem Prefer a well-tested Python (3.13 .. 3.10); very new versions may lack
-rem prebuilt packages for the texture/audio decoders.
 set PY=
-for %%V in (3.13 3.12 3.11 3.10) do (
+for %%V in (3.13 3.12 3.11 3.14 3.10) do (
   if not defined PY (
     py -%%V --version >nul 2>nul && set PY=py -%%V
   )
@@ -19,7 +20,7 @@ if not defined PY (
   python --version >nul 2>nul && set PY=python
 )
 if not defined PY (
-  echo Python 3.10 - 3.13 is required: https://www.python.org/downloads/
+  echo Python 3.10 or newer is required: https://www.python.org/downloads/
   echo Tick "Add python.exe to PATH" during setup.
   pause
   exit /b 1
@@ -38,36 +39,20 @@ if not exist .venv\Scripts\python.exe (
   %PY% -m venv .venv || goto :fail
   >.venv\created-with.txt echo %PYVER%
 )
-call .venv\Scripts\activate.bat
+set VPY=.venv\Scripts\python.exe
 echo Installing/updating required packages ...
-python -m pip install --disable-pip-version-check --no-cache-dir -q -r requirements.txt || goto :fail
-rem Optional: reads the game's script data into out\meta. Not needed to play.
-python -m pip install --disable-pip-version-check --no-cache-dir -q TypeTreeGeneratorAPI >nul 2>nul
+%VPY% -m pip install --disable-pip-version-check --no-cache-dir -q -r requirements.txt || goto :fail
 
-rem If Python gets killed by a crash inside a decoder, the extractor skips the
-rem object that caused it on the next run, so simply start it again.
-set TRIES=0
-:run
-set /a TRIES+=1
 if "%~1"=="" (
-  python dsw_extract.py --out out
+  %VPY% %SCRIPT% --out out --work work
 ) else (
-  python dsw_extract.py --game "%~1" --out out
+  %VPY% %SCRIPT% "%~1" --out out --work work
 )
-set RC=%errorlevel%
-if "%RC%"=="0" goto :ok
-if "%RC%"=="1" goto :fail
-if "%RC%"=="2" goto :fail
-if %TRIES% GEQ 10 goto :fail
-echo.
-echo The extractor stopped unexpectedly (code %RC%). Restarting, the object that caused it is skipped ...
-echo.
-goto :run
-
-:ok
+if errorlevel 1 goto :fail
 echo.
 echo Finished. Copy the "ux0" folder inside "%~dp0out" to your Vita's ux0:
 echo so that ux0:data\DeepSpaceWaifu\manifest.json exists.
+echo The "work" folder is only needed to run this again and may be deleted.
 pause
 exit /b 0
 

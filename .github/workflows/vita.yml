@@ -57,19 +57,21 @@ jobs:
           python tools/make_demo_data.py --out demo
           test -f demo/ux0/data/DeepSpaceWaifu/manifest.json
           test -f demo/ux0/data/DeepSpaceWaifu/levels.json
-          python -m py_compile tools/stages/dsw_stages.py
-          python tools/stages/dsw_stages.py --help > /dev/null
-          python tools/stages/dsw_ripper_assets.py --help > /dev/null
-          python -m py_compile tools/stages/dsw_menu.py
-          python tools/stages/dsw_menu.py --help > /dev/null
+          python -m py_compile tools/stages/*.py
+          for t in build stages menu ripper_assets extras packs keys; do
+            python tools/stages/dsw_$t.py --help > /dev/null
+          done
 
       - name: Package extractor
         run: |
           mkdir -p dist/DSW-Vita-Extractor
           cp tools/extractor/dsw_extract.py tools/extractor/requirements.txt \
              tools/extractor/Extract.bat tools/extractor/extract.sh dist/DSW-Vita-Extractor/
-          cp README.md docs/levels.md dist/DSW-Vita-Extractor/
-          cp tools/stages/dsw_stages.py tools/stages/dsw_menu.py tools/stages/dsw_ripper_assets.py tools/stages/Stages.bat dist/DSW-Vita-Extractor/
+          sed -i 's/$/\r/' dist/DSW-Vita-Extractor/Extract.bat  # Windows line ends
+          cp tools/stages/*.py tools/stages/dsw_bc.cs tools/stages/dsw_keys.json dist/DSW-Vita-Extractor/
+          python tools/stages/dsw_packs.py --write-names dist/DSW-Vita-Extractor/dsw_engine_names.json
+          cp README.md docs/packs.md dist/DSW-Vita-Extractor/
+          python dist/DSW-Vita-Extractor/dsw_build.py --help > /dev/null
           cd dist && zip -r DSW-Vita-Extractor.zip DSW-Vita-Extractor
           cd .. && (cd demo && zip -r ../dist/DSW-Vita-DemoData.zip ux0)
 
